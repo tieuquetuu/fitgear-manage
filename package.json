@@ -1,0 +1,26 @@
+{
+  "name": "fitgear-manage",
+  "version": "1.0.0",
+  "description": "Modular management & synchronization CLI for FitgearShop (products, productCategories, productBrands, news, newCategories)",
+  "type": "commonjs",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "help": "node index.js --help",
+    "sync:all": "node index.js all",
+    "sync:all:dry": "node index.js all --dry-run",
+    "sync:products": "node index.js products",
+    "sync:products:dry": "node index.js products --dry-run",
+    "sync:productCategories": "node index.js productCategories",
+    "sync:productCategories:dry": "node index.js productCategories --dry-run",
+    "sync:productBrands": "node index.js productBrands",
+    "sync:productBrands:dry": "node index.js productBrands --dry-run",
+    "sync:news": "node index.js news",
+    "sync:news:dry": "node index.js news --dry-run",
+    "sync:newCategories": "node index.js newCategories",
+    "sync:newCategories:dry": "node index.js newCategories --dry-run"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

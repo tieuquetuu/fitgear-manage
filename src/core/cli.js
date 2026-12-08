@@ -1,0 +1,125 @@
+const {
+    AVAILABLE_MODULES,
+    resolveModuleName,
+    VARIATION_CONCURRENCY,
+} = require('../config/env');
+
+function printHelp() {
+    console.log(`
+fitgear-manage — Hệ thống quản lý & đồng bộ dữ liệu FitgearShop
+
+Cú pháp:
+  node index.js <module> [tùy chọn]
+
+Các module hỗ trợ:
+  products            Đồng bộ sản phẩm (5 bước: fetch -> variations -> wp -> diff -> push)
+  productCategories   Đồng bộ danh mục sản phẩm (4 bước: fetch -> wp -> diff -> push)
+  productBrands       Đồng bộ thương hiệu sản phẩm (4 bước: fetch -> wp -> diff -> push)
+  newCategories       Đồng bộ danh mục tin tức (4 bước: fetch -> wp -> diff -> push)
+  news                Đồng bộ bài viết / tin tức (4 bước: fetch -> wp -> diff -> push)
+  all                 Chạy lần lượt tất cả module theo thứ tự phụ thuộc
+
+Tùy chọn chung:
+  --step=<tên_bước>   Chạy riêng 1 bước:
+                        - Với products: all | fetch | variations | wp | diff | push
+                        - Với các module khác: all | fetch | wp | diff | push
+  --dry-run           Mô phỏng bước push, không ghi dữ liệu lên WordPress
+  --mode=create|update Chỉ đẩy nhóm tạo mới hoặc cập nhật ở bước push
+  --id=<legacyId>     Chỉ xử lý 1 mã ID cụ thể từ web cũ
+  --limit=<số>        Giới hạn số lượng bản ghi xử lý
+  --concurrency=<số>  Số luồng song song lấy biến thể products (mặc định: ${VARIATION_CONCURRENCY})
+  --reset             Xóa checkpoint của module hiện tại và chạy lại từ đầu
+  --reset-variations  (products) Bỏ qua cache variations-checkpoint.json, tải lại biến thể mới
+  --reset-push        Bỏ qua cache push-checkpoint.json ở bước push
+  --debug-payload     In chi tiết JSON GraphQL input trước khi gửi
+  --skip-meta         (products) Không gửi fitgearLegacyProductMeta khi push (dùng để test)
+  --help, -h          Hiển thị hướng dẫn sử dụng
+
+Ví dụ:
+  node index.js products
+  node index.js products --step=diff
+  node index.js products --step=push --id=17192 --dry-run
+  node index.js productCategories --dry-run
+  node index.js productBrands
+  node index.js news --limit=10 --dry-run
+  node index.js all --dry-run
+`);
+}
+
+function parseCliArgs(argv = process.argv.slice(2)) {
+    const opts = {
+        help: false,
+        moduleName: '',
+        step: 'all',
+        dryRun: false,
+        onlyMode: '',
+        onlyId: '',
+        limit: 0,
+        concurrency: VARIATION_CONCURRENCY,
+        reset: false,
+        resetVariations: false,
+        resetPush: false,
+        debugPayload: false,
+        skipMeta: false,
+    };
+
+    for (const arg of argv) {
+        if (arg === '--help' || arg === '-h') {
+            opts.help = true;
+        } else if (!arg.startsWith('--') && !opts.moduleName) {
+            const resolved = resolveModuleName(arg);
+            if (!resolved) {
+                throw new Error(
+                    `Module không hợp lệ: "${arg}". Các module hợp lệ: ${AVAILABLE_MODULES.join(', ')}, all`
+                );
+            }
+            opts.moduleName = resolved;
+        } else if (arg.startsWith('--module=')) {
+            const rawMod = arg.split('=')[1];
+            const resolved = resolveModuleName(rawMod);
+            if (!resolved) {
+                throw new Error(
+                    `Module không hợp lệ: "${rawMod}". Các module hợp lệ: ${AVAILABLE_MODULES.join(', ')}, all`
+                );
+            }
+            opts.moduleName = resolved;
+        } else if (arg.startsWith('--step=')) {
+            opts.step = String(arg.split('=')[1] || 'all').trim();
+        } else if (arg === '--dry-run') {
+            opts.dryRun = true;
+        } else if (arg.startsWith('--mode=')) {
+            opts.onlyMode = String(arg.split('=')[1] || '').trim();
+        } else if (arg.startsWith('--id=')) {
+            opts.onlyId = String(arg.split('=')[1] || '').trim();
+        } else if (arg.startsWith('--limit=')) {
+            opts.limit = Math.max(0, Number(arg.split('=')[1]) || 0);
+        } else if (arg.startsWith('--concurrency=')) {
+            opts.concurrency = Math.max(1, Number(arg.split('=')[1]) || VARIATION_CONCURRENCY);
+        } else if (arg === '--reset') {
+            opts.reset = true;
+            opts.resetVariations = true;
+            opts.resetPush = true;
+        } else if (arg === '--reset-variations') {
+            opts.resetVariations = true;
+        } else if (arg === '--reset-push') {
+            opts.resetPush = true;
+        } else if (arg === '--debug-payload') {
+            opts.debugPayload = true;
+        } else if (arg === '--skip-meta') {
+            opts.skipMeta = true;
+        } else {
+            throw new Error(`Tham số không được hỗ trợ: "${arg}". Chạy "node index.js --help" để xem hướng dẫn.`);
+        }
+    }
+
+    if (!opts.help && !opts.moduleName) {
+        opts.help = true;
+    }
+
+    return opts;
+}
+
+module.exports = {
+    parseCliArgs,
+    printHelp,
+};
