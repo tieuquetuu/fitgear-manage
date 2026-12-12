@@ -45,6 +45,7 @@ async function stepPushWp(
     diffResult,
     {
         dryRun = false,
+        force = false,
         onlyMode = '',
         limit = 0,
         resetPush = false,
@@ -70,7 +71,7 @@ async function stepPushWp(
         rawQueue = [...(diffResult?.toCreate || []), ...(diffResult?.toUpdate || [])];
     }
 
-    const completedIds = dryRun ? new Set() : loadCompletedPushIds(pushCheckpointFile, resetPush);
+    const completedIds = dryRun || force ? new Set() : loadCompletedPushIds(pushCheckpointFile, resetPush);
     if (completedIds.size > 0) {
         log?.info?.(
             `Phát hiện push-checkpoint trước đó (${completedIds.size} thương hiệu đã đồng bộ). Dùng --reset-push nếu muốn đẩy lại từ đầu.`
@@ -128,7 +129,7 @@ async function stepPushWp(
             );
             const tag = isUpdate ? 'UPDATE' : 'CREATE';
             const imgInfo = input.image?.src ? `image="${input.image.src}"` : 'image=none';
-            log?.dim?.(`[${i + 1}/${queue.length}] [${tag}] #${item.legacyId} ${item.name} (slug: ${item.slug}) | ${imgInfo}`);
+            log?.dim?.(`[${i + 1}/${queue.length}] [${tag}] #${item.legacyId} ${item.name} | ${imgInfo}`);
             if (debugPayload) {
                 log?.dim?.(JSON.stringify(input, null, 2));
             }
@@ -151,6 +152,7 @@ async function stepPushWp(
         const item = queue[i];
         const isUpdate = item.action === 'update';
         const prefix = `[${i + 1}/${queue.length}]`;
+        const itemStartedAt = performance.now();
 
         try {
             const input = buildBrandMutationInput(
@@ -171,12 +173,14 @@ async function stepPushWp(
                 throw new Error('WPGraphQL không trả về thông tin productBrand sau khi lưu.');
             }
 
+            const itemElapsed = formatDuration(performance.now() - itemStartedAt);
             const record = {
                 legacyId: item.legacyId,
                 wpId: saved.id || item.wpId || null,
                 databaseId: Number(saved.databaseId || item.databaseId) || null,
                 name: saved.name || item.name,
                 slug: saved.slug || item.slug,
+                duration: itemElapsed,
                 syncedAt: new Date().toISOString(),
             };
 
@@ -186,7 +190,7 @@ async function stepPushWp(
                 report.updated.push({ ...record, changes: item.changes || [] });
                 report.summary.updated += 1;
                 log?.success?.(
-                    `${prefix} Cập nhật #${item.legacyId} "${item.name}" -> WP #${record.databaseId} (${record.slug})`
+                    `${prefix} Cập nhật #${item.legacyId} "${item.name}" -> WP #${record.databaseId} (${record.slug}) [${itemElapsed}]`
                 );
                 const changedFields = (item.changes || []).map((c) => c.field).join(', ');
                 if (changedFields) {
@@ -197,20 +201,22 @@ async function stepPushWp(
                 report.summary.created += 1;
                 const imgNote = input.image?.src ? 'kèm ảnh đại diện' : 'không ảnh';
                 log?.success?.(
-                    `${prefix} Tạo mới #${item.legacyId} "${item.name}" -> WP #${record.databaseId} (${record.slug}, ${imgNote})`
+                    `${prefix} Tạo mới #${item.legacyId} "${item.name}" -> WP #${record.databaseId} (${record.slug}, ${imgNote}) [${itemElapsed}]`
                 );
             }
         } catch (err) {
+            const itemElapsed = formatDuration(performance.now() - itemStartedAt);
             const message = err?.message || String(err);
             report.failed.push({
                 action: item.action,
                 legacyId: item.legacyId,
                 name: item.name,
                 slug: item.slug,
+                duration: itemElapsed,
                 error: message,
             });
             report.summary.failed += 1;
-            log?.error?.(`${prefix} Lỗi #${item.legacyId} "${item.name}": ${message}`, err);
+            log?.error?.(`${prefix} Lỗi #${item.legacyId} "${item.name}" [${itemElapsed}]: ${message}`, err);
         }
 
         report.syncedAt = new Date().toISOString();

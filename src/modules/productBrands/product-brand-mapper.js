@@ -156,7 +156,6 @@ function buildBrandMutationInput(item, wpId = null, existingWp = null) {
     };
 
     if (!isUpdate) {
-        input.slug = item.slug;
         if (uploadImageSrc) {
             input.image = { src: uploadImageSrc };
         }

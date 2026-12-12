@@ -28,6 +28,7 @@ Tùy chọn chung:
   --id=<legacyId>     Chỉ xử lý 1 mã ID cụ thể từ web cũ
   --limit=<số>        Giới hạn số lượng bản ghi xử lý
   --concurrency=<số>  Số luồng song song lấy biến thể products (mặc định: ${VARIATION_CONCURRENCY})
+  --force             Ép cập nhật lại bản ghi dù dữ liệu diff không thay đổi
   --reset             Xóa checkpoint của module hiện tại và chạy lại từ đầu
   --reset-variations  (products) Bỏ qua cache variations-checkpoint.json, tải lại biến thể mới
   --reset-push        Bỏ qua cache push-checkpoint.json ở bước push
@@ -52,6 +53,7 @@ function parseCliArgs(argv = process.argv.slice(2)) {
         moduleName: '',
         step: 'all',
         dryRun: false,
+        force: false,
         onlyMode: '',
         onlyId: '',
         limit: 0,
@@ -87,6 +89,8 @@ function parseCliArgs(argv = process.argv.slice(2)) {
             opts.step = String(arg.split('=')[1] || 'all').trim();
         } else if (arg === '--dry-run') {
             opts.dryRun = true;
+        } else if (arg === '--force') {
+            opts.force = true;
         } else if (arg.startsWith('--mode=')) {
             opts.onlyMode = String(arg.split('=')[1] || '').trim();
         } else if (arg.startsWith('--id=')) {

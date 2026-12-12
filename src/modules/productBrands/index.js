@@ -120,6 +120,7 @@ async function runProductBrandsModule(options = {}) {
         }
         return stepPushWp(diff, {
             dryRun,
+            force,
             onlyMode,
             limit,
             resetPush,
@@ -145,6 +146,7 @@ async function runProductBrandsModule(options = {}) {
 
     const push = await stepPushWp(diff, {
         dryRun,
+        force,
         onlyMode,
         limit,
         resetPush,
