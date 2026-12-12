@@ -1,89 +1,53 @@
-const { getModulePaths, WP_PAGE_SIZE } = require('../../../config/env');
-const { graphqlRequest, ensureGraphQLAuthenticated } = require('../../../services/wp-graphql');
+const { WP_PAGE_SIZE } = require('../../../config/env');
 const { writeJsonAtomic, formatDuration } = require('../../../core/transform');
+const { fetchWpCategoriesPage } = require('../product-category-client');
+const { mapWpCategory } = require('../product-category-mapper');
 
-const PATHS = getModulePaths('productCategories');
-
-const GET_WP_PRODUCT_CATEGORIES_QUERY = `
-  query GetAllWpProductCategories($first: Int!, $after: String) {
-    productCategories(first: $first, after: $after) {
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
-        id
-        databaseId
-        name
-        slug
-        parentDatabaseId
-        fitgearLegacyProductCategoryMeta {
-          info {
-            id
-            name
-            key
-            type
-            parent
-            published
-            isSale
-            home
-            ordering
-            image
-            ads
-            icon
-            icon2
-          }
-          google {
-            title
-            keywords
-            description
-          }
-        }
-      }
-    }
-  }
-`;
-
-async function runStep2FetchWp({ logger, pageSize = WP_PAGE_SIZE, limit = 0 } = {}) {
-    const startedAt = Date.now();
-    logger.step(2, 'Lấy danh sách danh mục sản phẩm trên web mới qua WooGraphQL -> wp-productCategories.json');
-
-    await ensureGraphQLAuthenticated(logger);
+async function stepFetchWp({ outputFile, pageSize = WP_PAGE_SIZE || 100, log } = {}) {
+    const startedAt = performance.now();
+    log?.step?.(2, 'Tải danh mục product_cat hiện có trên WordPress CMS');
 
     const nodes = [];
     let after = null;
-    let hasNextPage = true;
-    let pageNum = 0;
+    let page = 0;
 
-    while (hasNextPage) {
-        pageNum++;
-        const batchSize = limit > 0 ? Math.min(pageSize, limit - nodes.length) : pageSize;
-        if (batchSize <= 0) break;
-
-        const data = await graphqlRequest(
-            GET_WP_PRODUCT_CATEGORIES_QUERY,
-            { first: batchSize, after },
-            { logger, label: `GetWpProductCategories(page=${pageNum})` }
-        );
-
-        const conn = data?.productCategories;
+    while (true) {
+        page += 1;
+        const conn = await fetchWpCategoriesPage({ first: Number(pageSize) || 100, after, logger: log });
         const pageNodes = Array.isArray(conn?.nodes) ? conn.nodes : [];
         nodes.push(...pageNodes);
+        log?.progress?.(`Trang ${page}: nhận ${pageNodes.length} danh mục (tổng tích lũy: ${nodes.length})`);
 
-        hasNextPage = Boolean(conn?.pageInfo?.hasNextPage);
-        after = conn?.pageInfo?.endCursor || null;
-
-        logger.progress(`Trang WP #${pageNum}: nhận ${pageNodes.length} danh mục | Tổng: ${nodes.length}`);
-        if (pageNodes.length === 0) break;
+        if (!conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor) {
+            break;
+        }
+        after = conn.pageInfo.endCursor;
     }
 
-    writeJsonAtomic(PATHS.wpRawFile, nodes);
-    logger.success(
-        `Bước 2 hoàn tất: Đã lưu ${nodes.length} danh mục web mới vào ${PATHS.wpRawFile} (${formatDuration(Date.now() - startedAt)})`
+    const items = nodes.map(mapWpCategory);
+    const linkedLegacyCount = items.filter((item) => Boolean(item.info.id)).length;
+
+    const result = {
+        fetchedAt: new Date().toISOString(),
+        total: items.length,
+        linkedLegacyCount,
+        items,
+    };
+
+    if (outputFile) {
+        writeJsonAtomic(outputFile, result);
+        log?.dim?.(`Đã lưu dữ liệu WordPress tại: ${outputFile}`);
+    }
+
+    const elapsed = formatDuration(performance.now() - startedAt);
+    log?.success?.(
+        `Hoàn tất Bước 2: ${result.total} danh mục trên WordPress (${linkedLegacyCount} đã gắn legacy ID) [${elapsed}]`
     );
-    return nodes;
+
+    return result;
 }
 
 module.exports = {
-    runStep2FetchWp,
+    stepFetchWp,
+    fetchWpCategories: stepFetchWp,
 };

@@ -1,105 +1,228 @@
-const fs = require('fs');
-const { getModulePaths } = require('../../../config/env');
-const { readJsonSafe, writeJsonAtomic, toCleanString, formatDuration } = require('../../../core/transform');
-const { flattenCategoryTree, normalizeLegacyProductCategory } = require('../product-category-mapper');
+const { writeJsonAtomic, toCleanString, formatDuration } = require('../../../core/transform');
 
-const PATHS = getModulePaths('productCategories');
+function computeChanges(legacy, wp, wpByLegacyId) {
+    const wpHasThumbnail = Boolean(Number(wp?.thumbnailId) > 0 || toCleanString(wp?.thumbnailUrl));
+    const wpHasMetaImage = Boolean(toCleanString(wp?.info?.image));
 
-async function runStep3Diff({ logger, onlyId = '', limit = 0 } = {}) {
-    const startedAt = Date.now();
-    logger.step(3, 'Đối chiếu danh mục sản phẩm 2 bên -> productCategories-diff.json');
+    const pairs = [
+        ['name', legacy.name, wp.name],
+        ['info.name', legacy.info.name, wp.info.name],
+        ['info.id', legacy.info.id, wp.info.id],
+        ['info.key', legacy.info.key, wp.info.key],
+        ['info.type', legacy.info.type, wp.info.type],
+        ['info.parent', legacy.info.parent, wp.info.parent],
+        ['info.published', legacy.info.published, wp.info.published],
+        ['info.isSale', legacy.info.isSale, wp.info.isSale],
+        ['info.home', legacy.info.home, wp.info.home],
+        ['info.ordering', legacy.info.ordering, wp.info.ordering],
+        ['info.ads', legacy.info.ads, wp.info.ads],
+        ['info.icon', legacy.info.icon, wp.info.icon],
+        ['info.icon2', legacy.info.icon2, wp.info.icon2],
+        ['google.title', legacy.google.title, wp.google.title],
+        ['google.keywords', legacy.google.keywords, wp.google.keywords],
+        ['google.description', legacy.google.description, wp.google.description],
+    ];
 
-    if (!fs.existsSync(PATHS.legacyRawFile)) {
-        throw new Error(`Không tìm thấy ${PATHS.legacyRawFile}. Hãy chạy --step=fetch trước.`);
-    }
-    if (!fs.existsSync(PATHS.wpRawFile)) {
-        throw new Error(`Không tìm thấy ${PATHS.wpRawFile}. Hãy chạy --step=wp trước.`);
-    }
-
-    const legacyRaw = readJsonSafe(PATHS.legacyRawFile, []);
-    const wpNodes = readJsonSafe(PATHS.wpRawFile, []);
-    const cp = readJsonSafe(PATHS.checkpointFile, { synced: {} });
-
-    let flatItems = flattenCategoryTree(legacyRaw);
-    if (onlyId) {
-        flatItems = flatItems.filter((item) => toCleanString(item.raw.id) === onlyId);
-    } else if (limit > 0) {
-        flatItems = flatItems.slice(0, limit);
-    }
-
-    const wpByLegacyId = new Map();
-    for (const wp of wpNodes) {
-        const legId = toCleanString(wp?.fitgearLegacyProductCategoryMeta?.info?.id);
-        if (legId) wpByLegacyId.set(legId, wp);
+    if (!wpHasMetaImage) {
+        pairs.push(['info.image', legacy.info.image, wp.info.image]);
     }
 
-    const createList = [];
-    const updateList = [];
-    const skipList = [];
+    const changes = [];
+    for (const [field, nextVal, prevVal] of pairs) {
+        if (toCleanString(nextVal) !== toCleanString(prevVal)) {
+            changes.push({
+                field,
+                from: prevVal ?? '',
+                to: nextVal ?? '',
+            });
+        }
+    }
 
-    for (const item of flatItems) {
-        const legacyId = toCleanString(item.raw.id);
-        const wpParentId =
-            item.parentLegacyId && item.parentLegacyId !== '0'
-                ? cp.synced?.[item.parentLegacyId]?.wpId || wpByLegacyId.get(item.parentLegacyId)?.databaseId || null
-                : null;
+    if (legacy.parentLegacyId && legacy.parentLegacyId !== '0') {
+        const expectedParentWp = wpByLegacyId.get(toCleanString(legacy.parentLegacyId));
+        if (
+            expectedParentWp?.databaseId &&
+            Number(wp.parentDatabaseId) !== Number(expectedParentWp.databaseId)
+        ) {
+            changes.push({
+                field: 'parentId',
+                from: String(wp.parentDatabaseId || 0),
+                to: `${expectedParentWp.databaseId} (legacy #${legacy.parentLegacyId})`,
+            });
+        }
+    } else if (Number(wp.parentDatabaseId) > 0) {
+        changes.push({
+            field: 'parentId',
+            from: String(wp.parentDatabaseId),
+            to: '0',
+        });
+    }
 
-        const normalized = normalizeLegacyProductCategory(item.raw, { wpParentId });
-        const existingWp = wpByLegacyId.get(legacyId) || null;
+    if (!wpHasThumbnail && toCleanString(legacy.info.image)) {
+        changes.push({
+            field: 'image.src',
+            from: '',
+            to: legacy.info.image,
+        });
+    }
 
-        if (!existingWp) {
-            createList.push({
+    return changes;
+}
+
+function stepDiff(legacyItems = [], wpItems = [], { outputFile, onlyId = '', force = false, log } = {}) {
+    const startedAt = performance.now();
+    log?.step?.(3, 'Đối chiếu dữ liệu danh mục Legacy <-> WordPress (Diff)');
+
+    const byLegacyId = new Map();
+    const bySlug = new Map();
+
+    for (const wp of wpItems) {
+        if (wp?.info?.id) {
+            byLegacyId.set(toCleanString(wp.info.id), wp);
+        }
+        if (wp?.slug) {
+            bySlug.set(toCleanString(wp.slug).toLowerCase(), wp);
+        }
+    }
+
+    // Khớp toàn bộ cây trước để tránh xung đột slug giữa cha/con (ví dụ #519 và #520 đều có _key="mam-dia-than")
+    const claimedWpDatabaseIds = new Set();
+    const matchedByLegacyId = new Map();
+
+    for (const legacy of legacyItems) {
+        const directMatch = byLegacyId.get(toCleanString(legacy.legacyId));
+        if (directMatch) {
+            matchedByLegacyId.set(legacy.legacyId, directMatch);
+            if (directMatch.databaseId) {
+                claimedWpDatabaseIds.add(directMatch.databaseId);
+            }
+        }
+    }
+
+    for (const legacy of legacyItems) {
+        if (matchedByLegacyId.has(legacy.legacyId)) {
+            continue;
+        }
+        const slugCandidate = bySlug.get(toCleanString(legacy.slug).toLowerCase());
+        if (
+            slugCandidate &&
+            !slugCandidate.info?.id &&
+            !claimedWpDatabaseIds.has(slugCandidate.databaseId)
+        ) {
+            matchedByLegacyId.set(legacy.legacyId, slugCandidate);
+            if (slugCandidate.databaseId) {
+                claimedWpDatabaseIds.add(slugCandidate.databaseId);
+            }
+        }
+    }
+
+    const targetId = toCleanString(onlyId);
+    const targetItems = targetId
+        ? legacyItems.filter((item) => toCleanString(item.legacyId) === targetId)
+        : legacyItems;
+
+    if (targetId) {
+        log?.info?.(`Lọc theo --id=${targetId}: tìm thấy ${targetItems.length}/${legacyItems.length} danh mục.`);
+        if (targetItems.length === 0) {
+            log?.warn?.(`Không tìm thấy danh mục có ID=${targetId} trong dữ liệu website cũ.`);
+        }
+    }
+
+    const toCreate = [];
+    const toUpdate = [];
+    const skipped = [];
+
+    for (const legacy of targetItems) {
+        const matched = matchedByLegacyId.get(legacy.legacyId) || null;
+
+        if (!matched) {
+            toCreate.push({
                 action: 'create',
-                legacyId,
-                name: normalized.name,
-                depth: item.depth,
-                normalized,
+                legacyId: legacy.legacyId,
+                parentLegacyId: legacy.parentLegacyId,
+                depth: legacy.depth,
+                name: legacy.name,
+                slug: legacy.slug,
+                data: legacy,
             });
             continue;
         }
 
-        const wpInfo = existingWp.fitgearLegacyProductCategoryMeta?.info || {};
-        const changedFields = [];
-        if (toCleanString(existingWp.name) !== normalized.name) changedFields.push('name');
-        if (toCleanString(wpInfo.published) !== normalized.published) changedFields.push('published');
-        if (toCleanString(wpInfo.ordering) !== normalized.ordering) changedFields.push('ordering');
-        if (toCleanString(wpInfo.home) !== normalized.home) changedFields.push('home');
-        if (toCleanString(wpInfo.isSale) !== normalized.isSale) changedFields.push('isSale');
-
-        if (changedFields.length === 0) {
-            skipList.push({ legacyId, wpId: existingWp.databaseId, name: normalized.name });
+        const changes = computeChanges(legacy, matched, matchedByLegacyId);
+        if (changes.length === 0 && !force) {
+            skipped.push({
+                action: 'skip',
+                legacyId: legacy.legacyId,
+                parentLegacyId: legacy.parentLegacyId,
+                wpId: matched.wpId,
+                databaseId: matched.databaseId,
+                name: legacy.name,
+                slug: matched.slug || legacy.slug,
+            });
         } else {
-            updateList.push({
+            toUpdate.push({
                 action: 'update',
-                legacyId,
-                wpId: existingWp.databaseId,
-                globalId: existingWp.id,
-                name: normalized.name,
-                changedFields,
-                normalized,
+                legacyId: legacy.legacyId,
+                parentLegacyId: legacy.parentLegacyId,
+                depth: legacy.depth,
+                wpId: matched.wpId,
+                databaseId: matched.databaseId,
+                name: legacy.name,
+                slug: matched.slug || legacy.slug,
+                changes: changes.length > 0 ? changes : [{ field: '_force', from: '', to: 'true' }],
+                existingWp: matched,
+                data: legacy,
             });
         }
     }
 
-    const diffReport = {
+    const diffResult = {
+        generatedAt: new Date().toISOString(),
         summary: {
-            generatedAt: new Date().toISOString(),
-            createCount: createList.length,
-            updateCount: updateList.length,
-            skipCount: skipList.length,
+            totalLegacy: targetItems.length,
+            totalWp: wpItems.length,
+            create: toCreate.length,
+            update: toUpdate.length,
+            skip: skipped.length,
         },
-        create: createList,
-        update: updateList,
-        skip: skipList,
+        toCreate,
+        toUpdate,
+        skipped,
     };
 
-    writeJsonAtomic(PATHS.diffFile, diffReport);
-    logger.success(
-        `Bước 3 hoàn tất: Tạo mới=${createList.length} | Cập nhật=${updateList.length} | Bỏ qua=${skipList.length} (${formatDuration(Date.now() - startedAt)})`
+    if (outputFile) {
+        writeJsonAtomic(outputFile, diffResult);
+        log?.dim?.(`Đã lưu báo cáo diff tại: ${outputFile}`);
+    }
+
+    if (toUpdate.length > 0) {
+        log?.info?.(`Chi tiết ${toUpdate.length} danh mục cần cập nhật:`);
+        for (const item of toUpdate) {
+            const diffText = item.changes
+                .map((c) => `${c.field}: "${c.from}" -> "${c.to}"`)
+                .join(' | ');
+            log?.dim?.(`~ #${item.legacyId} ${item.name} (WP #${item.databaseId}): ${diffText}`);
+        }
+    }
+
+    if (toCreate.length > 0) {
+        const preview = toCreate
+            .slice(0, 10)
+            .map((c) => `#${c.legacyId} ${c.name} (parent=#${c.parentLegacyId})`)
+            .join(', ');
+        const more = toCreate.length > 10 ? ` ... (+${toCreate.length - 10} danh mục khác)` : '';
+        log?.dim?.(`+ Danh sách tạo mới (${toCreate.length}): ${preview}${more}`);
+    }
+
+    const elapsed = formatDuration(performance.now() - startedAt);
+    log?.success?.(
+        `Hoàn tất Bước 3: Tạo mới=${toCreate.length} | Cập nhật=${toUpdate.length} | Không đổi=${skipped.length} [${elapsed}]`
     );
-    return diffReport;
+
+    return diffResult;
 }
 
 module.exports = {
-    runStep3Diff,
+    stepDiff,
+    diffCategories: stepDiff,
 };

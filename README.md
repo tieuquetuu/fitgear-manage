@@ -96,6 +96,13 @@ Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa n
 4. `newCategories` (Danh mục tin tức)
 5. `news` (Tin tức / bài viết)
 
+### Chuẩn hóa riêng cho `productCategories`
+
+* **Duyệt cây phân cấp (Pre-order Traversal):** Tự động bỏ qua nút gốc ảo (`id: 0`, `"Danh mục gốc"`), làm phẳng cây theo thứ tự **danh mục cha trước — danh mục con sau** và ánh xạ động `parentId` ngay trong 1 lần chạy.
+* **Khớp định danh & tránh trùng slug:** Ưu tiên khớp theo `fitgearLegacyProductCategoryMeta.info.id`; tự động làm sạch ký tự khoảng trắng không ngắt (`\u00a0`) và không truyền `slug` khi tạo mới để WordPress tự sinh slug chuẩn cho các danh mục cha/con trùng `_key`.
+* **Chuẩn hóa URL hình ảnh (`/files/category/`):** Tự động chuyển đổi tên tệp tương đối của `_image`, `_ads`, `_icon`, `_icon2` thành URL đầy đủ `https://fitgearshop.vn/files/category/<file>` và sideload `_image` vào Media Library (`thumbnail_id`) thông qua `ProductCategoryImageInput`.
+* **Bảo toàn dữ liệu & trạng thái nhị phân:** Quy đổi `published`, `isSale`, `home` về `"0"` / `"1"`; không ghi đè `slug` hay tải lại ảnh đại diện nếu danh mục trên CMS đã có `thumbnail_id`.
+
 ### Chuẩn hóa riêng cho `productBrands`
 
 * **Khớp định danh:** Ưu tiên khớp theo `fitgearLegacyProductBrandMeta.info.id` (ID trên web cũ), dự phòng theo `slug`.
@@ -132,6 +139,8 @@ node index.js products --step=push --id=17192
 
 # Chạy các module danh mục, thương hiệu, tin tức (4 bước: fetch -> wp -> diff -> push)
 node index.js productCategories --dry-run
+node index.js productCategories --id=33
+node index.js productCategories
 node index.js productBrands --dry-run
 node index.js productBrands --id=609 --force
 node index.js productBrands
