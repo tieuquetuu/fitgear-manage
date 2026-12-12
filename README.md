@@ -4,7 +4,7 @@ Bộ công cụ CLI quản lý & đồng bộ dữ liệu đa module cho **Fitge
 
 ## 1. Yêu cầu hệ thống & Cài đặt
 
-* **Node.js:** `>= 18.0.0`
+* **Node.js:** `>= 26.0.0` (đã cấu hình sẵn tệp `.nvmrc` với phiên bản `26`)
 * Sao chép file cấu hình mẫu và điền thông tin kết nối:
 
 ```bash
@@ -17,9 +17,9 @@ cp .env.example .env
 # WordPress / WooGraphQL (Website mới)
 WP_GRAPHQL_URL=http://fitgearshopcms.local/graphql
 WP_GRAPHQL_TOKEN=
-WP_GRAPHQL_USERNAME=your_wp_username
+WP_GRAPHQL_USERNAME=admin
 WP_GRAPHQL_PASSWORD=your_wp_password
-WP_APP_PASSWORD=
+WP_APP_PASSWORD=xxxx_xxxx_xxxx_xxxx_xxxx_xxxx
 
 # Website cũ (fitgearshop.vn)
 LEGACY_BASE_URL=https://fitgearshop.vn
@@ -32,15 +32,15 @@ LEGACY_GET_PRODUCT_ENDPOINT=/post/getProduct
 LEGACY_GET_SIZE_ENDPOINT=/post/getSize
 LEGACY_GET_COLOR_ENDPOINT=/post/getColor
 LEGACY_GET_PRODUCT_FILE_ENDPOINT=/post/getProductFile
-LEGACY_PRODUCT_CATEGORIES_ENDPOINT=/category/getProductTypeTree
+LEGACY_PRODUCT_CATEGORIES_ENDPOINT=/category/getProductTypeRoot
 LEGACY_PRODUCT_BRANDS_ENDPOINT=/category/getBrandTypeRoot
-LEGACY_NEW_CATEGORIES_ENDPOINT=/combobox/getNewsCategory?type=all
+LEGACY_NEW_CATEGORIES_ENDPOINT=/combobox/getNewsCategory
 LEGACY_NEWS_ENDPOINT=/post/getNews
 
 # Tùy chọn Pipeline
 LEGACY_PAGE_ROWS=1000
 WP_PAGE_SIZE=100
-VARIATION_CONCURRENCY=5
+VARIATION_CONCURRENCY=10
 VARIATION_DELAY_MS=120
 PUSH_DELAY_MS=250
 MAX_RETRY_ATTEMPTS=3
@@ -52,7 +52,8 @@ RETRY_BASE_DELAY_MS=2000
 ```text
 fitgear-manage/
 ├── index.js                              # Bộ điều phối CLI trung tâm
-├── package.json                          # Khai báo npm scripts & phiên bản Node
+├── package.json                          # Khai báo npm scripts & yêu cầu Node >= 26.0.0
+├── .nvmrc                                # Khóa phiên bản Node.js 26
 ├── .env                                  # Cấu hình kết nối & endpoint (không commit)
 ├── .env.example                          # File mẫu biến môi trường
 ├── .gitignore                            # Bỏ qua node_modules, .env, cache, data, logs, checkpoints
@@ -70,7 +71,7 @@ fitgear-manage/
 │   ├── productBrands/
 │   ├── newCategories/
 │   └── news/
-├── logs/                                 # Log chi tiết theo từng module & logs/errors.log chung
+├── logs/                                 # Log chi tiết có màu theo từng module & logs/errors.log chung
 └── src/
     ├── config/env.js                     # Nạp .env, alias module & quản lý đường dẫn
     ├── core/                             # cli.js, logger.js, retry.js, transform.js
@@ -98,9 +99,9 @@ Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa n
 ### Chuẩn hóa riêng cho `productBrands`
 
 * **Khớp định danh:** Ưu tiên khớp theo `fitgearLegacyProductBrandMeta.info.id` (ID trên web cũ), dự phòng theo `slug`.
+* **Dữ liệu nguyên bản & tối ưu payload:** Giữ nguyên toàn bộ dữ liệu gốc từ website cũ trong `fitgearLegacyProductBrandMeta` (`info` và `google`). Khi tạo mới chỉ truyền `name`, `image: { src }` và `fitgearLegacyProductBrandMeta` (không truyền `slug` để WordPress tự sinh slug chuẩn).
 * **Chuẩn hóa trạng thái nhị phân:** Hai trường `info.published` và `info.isSale` được quy đổi đồng nhất 2 chiều về `"0"` / `"1"` khớp với cấu hình ACF Radio trên WordPress.
-* **Bảo toàn `slug` khi cập nhật:** Không đối chiếu hoặc ghi đè `slug` đối với các thương hiệu đã tồn tại trên WordPress.
-* **Bảo toàn ảnh đại diện (`image`):** Chỉ đối chiếu `info.image` và gửi URL ảnh để WordPress tải về Media Library khi thương hiệu trên CMS chưa có ảnh; bỏ qua nếu đã có ảnh để tránh tải trùng lặp.
+* **Bảo toàn `slug` và ảnh đại diện (`thumbnail_id`):** Không ghi đè `slug` khi cập nhật; chỉ gửi `image: { src }` để WordPress tải ảnh về Media Library (chống trùng lặp qua `_fitgear_source_url`) khi thương hiệu trên CMS chưa gắn ảnh đại diện (`thumbnail_id`).
 
 ### Đối chiếu dữ liệu cho `products` (`04-diff.js`)
 
@@ -132,6 +133,7 @@ node index.js products --step=push --id=17192
 # Chạy các module danh mục, thương hiệu, tin tức (4 bước: fetch -> wp -> diff -> push)
 node index.js productCategories --dry-run
 node index.js productBrands --dry-run
+node index.js productBrands --id=609 --force
 node index.js productBrands
 node index.js newCategories --dry-run
 node index.js news --limit=10 --dry-run
@@ -150,7 +152,8 @@ node index.js all
 | `--mode=create\|update` | Chỉ đẩy nhóm tạo mới hoặc cập nhật ở bước `push` |
 | `--id=<legacyId>` | Chỉ xử lý 1 mã ID cụ thể từ website cũ |
 | `--limit=<số>` | Giới hạn số lượng bản ghi xử lý |
-| `--concurrency=<số>` | Số luồng song song khi lấy biến thể sản phẩm (mặc định: `5`) |
+| `--concurrency=<số>` | Số luồng song song khi lấy biến thể sản phẩm (mặc định: `10`) |
+| `--force` | Ép cập nhật lại bản ghi dù dữ liệu diff không thay đổi và bỏ qua `push-checkpoint` |
 | `--reset` | Xóa checkpoint của module hiện tại và chạy lại từ đầu |
 | `--reset-variations` | *(products)* Bỏ qua `variations-checkpoint.json`, tải lại biến thể từ web cũ |
 | `--reset-push` | Bỏ qua `push-checkpoint.json` ở bước `push` |
