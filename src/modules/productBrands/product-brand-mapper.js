@@ -1,35 +1,45 @@
-const transform = require('../../core/transform');
-
-function cleanStr(value) {
-    if (typeof transform?.cleanStr === 'function') {
-        return transform.cleanStr(value);
-    }
-    if (typeof transform?.normalizeText === 'function') {
-        return String(transform.normalizeText(value) ?? '').trim();
-    }
-    return String(value ?? '').trim();
-}
+const { LEGACY_BASE_URL } = require('../../config/env');
+const { toCleanString, toFlagString } = require('../../core/transform');
 
 function normalizeBinaryFlag(value) {
     const raw = Array.isArray(value) ? value[0] : value;
-    const str = cleanStr(raw).toLowerCase();
-    if (str === '1' || str === 'true' || str === 'hiện' || str === 'có') {
+    const str = toCleanString(raw).toLowerCase();
+    if (str === 'hiện' || str === 'có') {
         return '1';
     }
-    return '0';
+    return toFlagString(str, '0');
+}
+
+function resolveAbsoluteImageUrl(rawImage) {
+    const trimmed = toCleanString(rawImage);
+    if (!trimmed) {
+        return '';
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+        return trimmed;
+    }
+    if (trimmed.startsWith('//')) {
+        return `https:${trimmed}`;
+    }
+    return `${LEGACY_BASE_URL}/${trimmed.replace(/^\/+/, '')}`;
 }
 
 function mapLegacyBrand(raw) {
-    const legacyId = cleanStr(raw?.id);
-    const name = cleanStr(raw?._name);
-    const slug = cleanStr(raw?._key);
+    if (!raw || typeof raw !== 'object') {
+        return null;
+    }
+
+    const legacyId = toCleanString(raw.id);
+    const name = toCleanString(raw._name);
+    const slug = toCleanString(raw._key);
 
     if (!legacyId || !name || !slug) {
         return null;
     }
 
-    const published = normalizeBinaryFlag(raw?._published);
-    const isSale = normalizeBinaryFlag(raw?._is_sale);
+    const published = normalizeBinaryFlag(raw._published);
+    const isSale = normalizeBinaryFlag(raw._is_sale);
+    const legacyImage = toCleanString(raw._image);
 
     return {
         legacyId,
@@ -41,14 +51,14 @@ function mapLegacyBrand(raw) {
             key: slug,
             published,
             isSale,
-            image: cleanStr(raw?._image),
-            link: cleanStr(raw?._link),
-            parent: cleanStr(raw?._parent) || '0',
+            image: legacyImage,
+            link: toCleanString(raw._link),
+            parent: toCleanString(raw._parent, '0') || '0',
         },
         google: {
-            title: cleanStr(raw?._google_title),
-            keywords: cleanStr(raw?._google_keywords),
-            description: cleanStr(raw?._google_description),
+            title: toCleanString(raw._google_title),
+            keywords: toCleanString(raw._google_keywords),
+            description: toCleanString(raw._google_description),
         },
     };
 }
@@ -62,7 +72,28 @@ function mapLegacyBrandList(payload) {
                 ? payload.data
                 : [];
 
-    return rows.map(mapLegacyBrand).filter(Boolean);
+    const items = [];
+    const invalidRows = [];
+
+    for (const row of rows) {
+        const mapped = mapLegacyBrand(row);
+        if (mapped) {
+            items.push(mapped);
+        } else {
+            invalidRows.push({
+                id: toCleanString(row?.id),
+                name: toCleanString(row?._name),
+                key: toCleanString(row?._key),
+            });
+        }
+    }
+
+    return {
+        items,
+        rawCount: rows.length,
+        skippedInvalid: invalidRows.length,
+        invalidRows,
+    };
 }
 
 function mapWpBrand(node) {
@@ -71,34 +102,37 @@ function mapWpBrand(node) {
     const google = meta.google || {};
 
     return {
-        wpId: cleanStr(node?.id),
+        wpId: toCleanString(node?.id),
         databaseId: Number(node?.databaseId) || 0,
-        name: cleanStr(node?.name),
-        slug: cleanStr(node?.slug),
+        name: toCleanString(node?.name),
+        slug: toCleanString(node?.slug),
+        thumbnailId: Number(node?.image?.databaseId) || 0,
+        thumbnailUrl: toCleanString(node?.image?.sourceUrl),
         info: {
-            name: cleanStr(info.name),
-            id: cleanStr(info.id),
-            key: cleanStr(info.key),
+            name: toCleanString(info.name),
+            id: toCleanString(info.id),
+            key: toCleanString(info.key),
             published: normalizeBinaryFlag(info.published),
             isSale: normalizeBinaryFlag(info.isSale),
-            image: cleanStr(info.image),
-            link: cleanStr(info.link),
-            parent: cleanStr(info.parent) || '0',
+            image: toCleanString(info.image),
+            link: toCleanString(info.link),
+            parent: toCleanString(info.parent, '0') || '0',
         },
         google: {
-            title: cleanStr(google.title),
-            keywords: cleanStr(google.keywords),
-            description: cleanStr(google.description),
+            title: toCleanString(google.title),
+            keywords: toCleanString(google.keywords),
+            description: toCleanString(google.description),
         },
     };
 }
 
 function buildBrandMutationInput(item, wpId = null, existingWp = null) {
     const isUpdate = Boolean(wpId);
-    const wpHasImage = Boolean(cleanStr(existingWp?.info?.image));
-    const resolvedInfoImage = isUpdate && wpHasImage
-        ? cleanStr(existingWp.info.image)
-        : cleanStr(item.info.image);
+    const wpHasThumbnail = Boolean(Number(existingWp?.thumbnailId) > 0 || toCleanString(existingWp?.thumbnailUrl));
+    const wpHasMetaImage = Boolean(toCleanString(existingWp?.info?.image));
+    const legacyImage = toCleanString(item?.info?.image);
+    const resolvedMetaImage = isUpdate && wpHasMetaImage ? toCleanString(existingWp.info.image) : legacyImage;
+    const uploadImageSrc = resolveAbsoluteImageUrl(legacyImage);
 
     const input = {
         name: item.name,
@@ -109,7 +143,7 @@ function buildBrandMutationInput(item, wpId = null, existingWp = null) {
                 key: item.info.key,
                 published: item.info.published,
                 isSale: item.info.isSale,
-                image: resolvedInfoImage,
+                image: resolvedMetaImage,
                 link: item.info.link || '',
                 parent: item.info.parent || '0',
             },
@@ -123,12 +157,13 @@ function buildBrandMutationInput(item, wpId = null, existingWp = null) {
 
     if (!isUpdate) {
         input.slug = item.slug;
-        input.image = item.info.image || '';
+        if (uploadImageSrc) {
+            input.image = { src: uploadImageSrc };
+        }
     } else {
         input.id = wpId;
-        // Chỉ gửi trường image (tải/gắn thumbnail_id) nếu thương hiệu trên WP chưa có ảnh
-        if (!wpHasImage && item.info.image) {
-            input.image = item.info.image;
+        if (!wpHasThumbnail && uploadImageSrc) {
+            input.image = { src: uploadImageSrc };
         }
     }
 
@@ -137,6 +172,7 @@ function buildBrandMutationInput(item, wpId = null, existingWp = null) {
 
 module.exports = {
     normalizeBinaryFlag,
+    resolveAbsoluteImageUrl,
     mapLegacyBrand,
     mapLegacyBrandList,
     mapWpBrand,

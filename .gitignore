@@ -9,6 +9,7 @@ node_modules/
 .env.local
 .env.*.local
 !.env.example
+package-lock.json
 
 # Runtime cache, generated data & logs
 cache/

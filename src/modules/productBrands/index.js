@@ -1,62 +1,109 @@
 const fs = require('fs');
-const path = require('path');
-const rawConfig = require('../../config/env');
-const loggerModule = require('../../core/logger');
+const { getModulePaths, SHARED_FILES } = require('../../config/env');
+const { createLogger, colorize, ANSI } = require('../../core/logger');
+const { readJsonSafe, toCleanString, formatDuration } = require('../../core/transform');
+const { ensureGraphQLAuthenticated } = require('../../services/wp-graphql');
 const { stepFetchLegacy } = require('./steps/01-fetch-legacy');
 const { stepFetchWp } = require('./steps/02-fetch-wp');
 const { stepDiff } = require('./steps/03-diff');
 const { stepPushWp } = require('./steps/04-push-wp');
 
-const config = rawConfig?.config || rawConfig || {};
-const ROOT_DIR = path.resolve(__dirname, '../../..');
-
-function createLogger() {
-    if (typeof loggerModule?.createModuleLogger === 'function') {
-        return loggerModule.createModuleLogger('productBrands');
-    }
-    const base = loggerModule?.logger || loggerModule || console;
-    return {
-        info: (...args) => (base.info ? base.info('[productBrands]', ...args) : console.log('[productBrands]', ...args)),
-        warn: (...args) => (base.warn ? base.warn('[productBrands]', ...args) : console.warn('[productBrands]', ...args)),
-        error: (...args) => (base.error ? base.error('[productBrands]', ...args) : console.error('[productBrands]', ...args)),
-    };
-}
-
 function resolvePaths() {
-    const modPaths = typeof config.getModulePaths === 'function' ? config.getModulePaths('productBrands') : {};
-    const dataDir = modPaths.dataDir || path.join(ROOT_DIR, 'data', 'productBrands');
-
+    const modPaths = getModulePaths('productBrands');
     return {
-        dataDir,
-        legacyFile: modPaths.legacyRawFile || path.join(dataDir, '01-legacy-brands.json'),
-        wpFile: modPaths.wpRawFile || path.join(dataDir, '02-wp-brands.json'),
-        diffFile: modPaths.diffFile || path.join(dataDir, '03-diff-brands.json'),
-        pushCheckpointFile: modPaths.pushCheckpointFile || path.join(dataDir, '04-push-checkpoint.json'),
-        sharedCheckpointFile:
-            config.SHARED_FILES?.PRODUCT_BRANDS_CHECKPOINT ||
-            config.CHECKPOINTS?.PRODUCT_BRANDS ||
-            path.join(ROOT_DIR, 'checkpoints', 'productBrands-checkpoint.json'),
+        dataDir: modPaths.dataDir,
+        legacyFile: modPaths.legacyRawFile,
+        wpFile: modPaths.wpRawFile,
+        diffFile: modPaths.diffFile,
+        pushCheckpointFile: modPaths.pushCheckpointFile,
+        sharedCheckpointFile: SHARED_FILES.PRODUCT_BRANDS_CHECKPOINT || modPaths.checkpointFile,
     };
 }
 
-function readItemsFromFile(filePath) {
-    if (!fs.existsSync(filePath)) {
-        throw new Error(`Không tìm thấy file trung gian: ${filePath}. Hãy chạy bước fetch trước.`);
+function resetModuleFiles(paths, log) {
+    const targets = [
+        paths.legacyFile,
+        paths.wpFile,
+        paths.diffFile,
+        paths.pushCheckpointFile,
+        paths.sharedCheckpointFile,
+    ];
+    let removed = 0;
+    for (const filePath of targets) {
+        if (filePath && fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+            removed += 1;
+        }
     }
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return Array.isArray(parsed?.items) ? parsed.items : [];
+    log.warn(`Đã xóa ${removed} tệp cache/checkpoint cũ của module productBrands (--reset).`);
+}
+
+function readItemsFromFile(filePath, stepHint) {
+    const parsed = readJsonSafe(filePath, null);
+    if (!parsed || !Array.isArray(parsed.items)) {
+        throw new Error(`Không tìm thấy dữ liệu hợp lệ tại ${filePath}. Hãy chạy "--step=${stepHint}" trước.`);
+    }
+    return parsed.items;
 }
 
 async function runProductBrandsModule(options = {}) {
     const opts = typeof options === 'object' && options !== null ? options : {};
-    const step = String(opts.step || 'all').toLowerCase();
+    const step = toCleanString(opts.step, 'all').toLowerCase();
     const dryRun = Boolean(opts.dryRun);
     const force = Boolean(opts.force);
-    const limit = opts.limit ? Number(opts.limit) : null;
-    const onlyId = opts.id || opts.onlyId || null;
+    const reset = Boolean(opts.reset);
+    const resetPush = Boolean(opts.resetPush);
+    const debugPayload = Boolean(opts.debugPayload);
+    const onlyMode = toCleanString(opts.onlyMode);
+    const limit = Number(opts.limit) > 0 ? Number(opts.limit) : 0;
+    const onlyId = toCleanString(opts.id || opts.onlyId);
 
-    const log = createLogger();
+    const startedAt = performance.now();
+    const log = createLogger('productBrands', step);
     const paths = resolvePaths();
+
+    const flagsSummary = [
+        `step=${step}`,
+        dryRun ? 'DRY-RUN' : 'LIVE',
+        onlyMode ? `mode=${onlyMode}` : '',
+        onlyId ? `id=${onlyId}` : '',
+        limit > 0 ? `limit=${limit}` : '',
+        force ? 'force=true' : '',
+        reset ? 'reset=true' : '',
+    ]
+        .filter(Boolean)
+        .join(' | ');
+
+    log.banner(`ĐỒNG BỘ THƯƠNG HIỆU SẢN PHẨM (PRODUCT BRANDS)\n  Cấu hình: ${flagsSummary}`);
+    log.dim(`File log chi tiết: ${log.logFilePath}`);
+
+    if (reset) {
+        resetModuleFiles(paths, log);
+    }
+
+    if (step === 'legacy') {
+        return stepFetchLegacy({ outputFile: paths.legacyFile, log });
+    }
+
+    if (step === 'diff') {
+        const legacyItems = readItemsFromFile(paths.legacyFile, 'legacy');
+        const wpItems = readItemsFromFile(paths.wpFile, 'wp');
+        return stepDiff(legacyItems, wpItems, {
+            outputFile: paths.diffFile,
+            onlyId,
+            force,
+            log,
+        });
+    }
+
+    // Các bước làm việc với WPGraphQL (wp, fetch, push, all) đều xác thực trước
+    if (step === 'wp' || step === 'fetch' || step === 'all' || (step === 'push' && !dryRun)) {
+        await ensureGraphQLAuthenticated(log);
+    }
+
+    if (step === 'wp') {
+        return stepFetchWp({ outputFile: paths.wpFile, log });
+    }
 
     if (step === 'fetch') {
         const [legacy, wp] = await Promise.all([
@@ -66,33 +113,17 @@ async function runProductBrandsModule(options = {}) {
         return { legacy, wp };
     }
 
-    if (step === 'legacy') {
-        return stepFetchLegacy({ outputFile: paths.legacyFile, log });
-    }
-
-    if (step === 'wp') {
-        return stepFetchWp({ outputFile: paths.wpFile, log });
-    }
-
-    if (step === 'diff') {
-        const legacyItems = readItemsFromFile(paths.legacyFile);
-        const wpItems = readItemsFromFile(paths.wpFile);
-        return stepDiff(legacyItems, wpItems, {
-            outputFile: paths.diffFile,
-            onlyId,
-            force,
-            log,
-        });
-    }
-
     if (step === 'push') {
-        if (!fs.existsSync(paths.diffFile)) {
-            throw new Error(`Không tìm thấy file diff: ${paths.diffFile}. Hãy chạy bước diff trước.`);
+        const diff = readJsonSafe(paths.diffFile, null);
+        if (!diff) {
+            throw new Error(`Không tìm thấy file diff: ${paths.diffFile}. Hãy chạy "--step=diff" trước.`);
         }
-        const diff = JSON.parse(fs.readFileSync(paths.diffFile, 'utf8'));
         return stepPushWp(diff, {
             dryRun,
+            onlyMode,
             limit,
+            resetPush,
+            debugPayload,
             pushCheckpointFile: paths.pushCheckpointFile,
             sharedCheckpointFile: paths.sharedCheckpointFile,
             log,
@@ -114,11 +145,23 @@ async function runProductBrandsModule(options = {}) {
 
     const push = await stepPushWp(diff, {
         dryRun,
+        onlyMode,
         limit,
+        resetPush,
+        debugPayload,
         pushCheckpointFile: paths.pushCheckpointFile,
         sharedCheckpointFile: paths.sharedCheckpointFile,
         log,
     });
+
+    const totalElapsed = formatDuration(performance.now() - startedAt);
+    console.log('');
+    log.banner(
+        `TỔNG KẾT PRODUCT BRANDS (${dryRun ? 'DRY-RUN' : 'HOÀN TẤT'}) — ${totalElapsed}\n` +
+        `  • Legacy: ${colorize(legacy.total, ANSI.brightCyan)} | WordPress trước sync: ${colorize(wp.total, ANSI.brightCyan)}\n` +
+        `  • Tạo mới: ${colorize(push.summary.created, ANSI.brightGreen)} | Cập nhật: ${colorize(push.summary.updated, ANSI.brightBlue)} | Bỏ qua: ${colorize(push.summary.skipped, ANSI.yellow)} | Lỗi: ${colorize(push.summary.failed, push.summary.failed > 0 ? ANSI.red : ANSI.dim)}\n` +
+        `  • Checkpoint: ${paths.sharedCheckpointFile}`
+    );
 
     return {
         module: 'productBrands',
@@ -128,7 +171,7 @@ async function runProductBrandsModule(options = {}) {
             wpBefore: wp.total,
             created: push.summary.created,
             updated: push.summary.updated,
-            skipped: diff.summary.skip,
+            skipped: push.summary.skipped,
             failed: push.summary.failed,
         },
         diff,

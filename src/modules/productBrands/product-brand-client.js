@@ -1,8 +1,6 @@
-const rawConfig = require('../../config/env');
-const legacyHttp = require('../../services/legacy-http');
-const wpGraphql = require('../../services/wp-graphql');
-
-const config = rawConfig?.config || rawConfig || {};
+const { LEGACY_ENDPOINTS } = require('../../config/env');
+const { ensureLegacySession, postLegacyForm } = require('../../services/legacy-http');
+const { graphqlRequest } = require('../../services/wp-graphql');
 
 const GET_PRODUCT_BRANDS_QUERY = `
   query GetProductBrands($first: Int!, $after: String) {
@@ -16,6 +14,10 @@ const GET_PRODUCT_BRANDS_QUERY = `
         databaseId
         name
         slug
+        image {
+          databaseId
+          sourceUrl
+        }
         fitgearLegacyProductBrandMeta {
           info {
             name
@@ -46,6 +48,18 @@ const CREATE_PRODUCT_BRAND_MUTATION = `
         databaseId
         name
         slug
+        image {
+          databaseId
+          sourceUrl
+        }
+        fitgearLegacyProductBrandMeta {
+          info {
+            id
+            name
+            key
+            image
+          }
+        }
       }
     }
   }
@@ -59,52 +73,39 @@ const UPDATE_PRODUCT_BRAND_MUTATION = `
         databaseId
         name
         slug
+        image {
+          databaseId
+          sourceUrl
+        }
+        fitgearLegacyProductBrandMeta {
+          info {
+            id
+            name
+            key
+            image
+          }
+        }
       }
     }
   }
 `;
 
-async function callWpGraphql(query, variables = {}) {
-    const requestFn =
-        wpGraphql?.graphqlRequest ||
-        wpGraphql?.wpGraphqlRequest ||
-        wpGraphql?.request;
-
-    if (typeof requestFn !== 'function') {
-        throw new Error(
-            `Không tìm thấy graphqlRequest trong src/services/wp-graphql.js (exports: ${Object.keys(wpGraphql || {}).join(', ')})`
-        );
-    }
-
-    return requestFn(query, variables);
-}
-
-async function fetchLegacyBrandsRaw() {
-    const endpoint =
-        config.LEGACY_PRODUCT_BRANDS_ENDPOINT ||
-        config.LEGACY_ENDPOINTS?.PRODUCT_BRANDS ||
-        config.LEGACY_ENDPOINTS?.GET_PRODUCT_BRANDS ||
-        process.env.LEGACY_PRODUCT_BRANDS_ENDPOINT;
-
+async function fetchLegacyBrandsRaw({ logger = null } = {}) {
+    const endpoint = LEGACY_ENDPOINTS.GET_PRODUCT_BRANDS;
     if (!endpoint) {
-        throw new Error('Thiếu cấu hình LEGACY_PRODUCT_BRANDS_ENDPOINT trong .env / src/config/env.js');
+        throw new Error('Thiếu cấu hình LEGACY_PRODUCT_BRANDS_ENDPOINT trong .env');
     }
 
-    if (typeof legacyHttp?.ensureLegacySession === 'function') {
-        await legacyHttp.ensureLegacySession();
-    }
-
-    if (typeof legacyHttp?.postLegacyForm === 'function') {
-        return legacyHttp.postLegacyForm(endpoint, {});
-    }
-
-    throw new Error(
-        `Không tìm thấy postLegacyForm trong src/services/legacy-http.js (exports: ${Object.keys(legacyHttp || {}).join(', ')})`
-    );
+    await ensureLegacySession({ logger });
+    return postLegacyForm(endpoint, {}, { logger, label: 'FetchLegacyProductBrands' });
 }
 
-async function fetchWpBrandsPage({ first = 100, after = null } = {}) {
-    const data = await callWpGraphql(GET_PRODUCT_BRANDS_QUERY, { first, after });
+async function fetchWpBrandsPage({ first = 100, after = null, logger = null } = {}) {
+    const data = await graphqlRequest(
+        GET_PRODUCT_BRANDS_QUERY,
+        { first, after },
+        { logger, label: `FetchWpProductBrands(first=${first})` }
+    );
 
     return (
         data?.productBrands || {
@@ -114,13 +115,17 @@ async function fetchWpBrandsPage({ first = 100, after = null } = {}) {
     );
 }
 
-async function createWpBrand(input) {
-    const data = await callWpGraphql(CREATE_PRODUCT_BRAND_MUTATION, { input });
+async function createWpBrand(input, { logger = null } = {}) {
+    const legacyId = input?.fitgearLegacyProductBrandMeta?.info?.id || '';
+    const label = `CreateProductBrand(#${legacyId}: ${input?.name || ''})`;
+    const data = await graphqlRequest(CREATE_PRODUCT_BRAND_MUTATION, { input }, { logger, label });
     return data?.createProductBrand?.productBrand || null;
 }
 
-async function updateWpBrand(input) {
-    const data = await callWpGraphql(UPDATE_PRODUCT_BRAND_MUTATION, { input });
+async function updateWpBrand(input, { logger = null } = {}) {
+    const legacyId = input?.fitgearLegacyProductBrandMeta?.info?.id || '';
+    const label = `UpdateProductBrand(#${legacyId}: ${input?.name || ''})`;
+    const data = await graphqlRequest(UPDATE_PRODUCT_BRAND_MUTATION, { input }, { logger, label });
     return data?.updateProductBrand?.productBrand || null;
 }
 

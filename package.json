@@ -21,6 +21,6 @@
     "sync:newCategories:dry": "node index.js newCategories --dry-run"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=26.0.0"
   }
 }

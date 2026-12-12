@@ -210,7 +210,7 @@ async function fetchTaxonomyLookupFromWp(logger = null) {
 
             if (hasMoreCat && data?.productCategories) {
                 for (const node of data.productCategories.nodes || []) {
-                    const legacyId = String(node?.fitgear9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8?.info?.id || '').trim();
+                    const legacyId = String(node?.fitgearLegacyProductCategoryMeta?.info?.id || '').trim();
                     if (legacyId && node.databaseId) {
                         categoryMap[legacyId] = Number(node.databaseId);
                     }

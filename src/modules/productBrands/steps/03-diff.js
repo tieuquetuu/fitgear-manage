@@ -1,13 +1,8 @@
-const fs = require('fs');
-const path = require('path');
-
-function saveJson(filePath, data) {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
-}
+const { writeJsonAtomic, toCleanString, formatDuration } = require('../../../core/transform');
 
 function computeChanges(legacy, wp) {
-    const wpHasImage = Boolean(String(wp?.info?.image ?? '').trim());
+    const wpHasThumbnail = Boolean(Number(wp?.thumbnailId) > 0 || toCleanString(wp?.thumbnailUrl));
+    const wpHasMetaImage = Boolean(toCleanString(wp?.info?.image));
 
     const pairs = [
         ['name', legacy.name, wp.name],
@@ -23,14 +18,13 @@ function computeChanges(legacy, wp) {
         ['google.description', legacy.google.description, wp.google.description],
     ];
 
-    // Chỉ so sánh image nếu thương hiệu trên WordPress chưa có ảnh
-    if (!wpHasImage) {
+    if (!wpHasMetaImage) {
         pairs.push(['info.image', legacy.info.image, wp.info.image]);
     }
 
     const changes = [];
     for (const [field, nextVal, prevVal] of pairs) {
-        if (String(nextVal ?? '') !== String(prevVal ?? '')) {
+        if (toCleanString(nextVal) !== toCleanString(prevVal)) {
             changes.push({
                 field,
                 from: prevVal ?? '',
@@ -38,25 +32,45 @@ function computeChanges(legacy, wp) {
             });
         }
     }
+
+    if (!wpHasThumbnail && toCleanString(legacy.info.image)) {
+        changes.push({
+            field: 'image.src',
+            from: '',
+            to: legacy.info.image,
+        });
+    }
+
     return changes;
 }
 
-function stepDiff(legacyItems = [], wpItems = [], { outputFile, onlyId = null, force = false, log } = {}) {
+function stepDiff(legacyItems = [], wpItems = [], { outputFile, onlyId = '', force = false, log } = {}) {
+    const startedAt = performance.now();
+    log?.step?.(3, 'Đối chiếu dữ liệu Legacy <-> WordPress (Diff)');
+
     const byLegacyId = new Map();
     const bySlug = new Map();
 
     for (const wp of wpItems) {
         if (wp?.info?.id) {
-            byLegacyId.set(String(wp.info.id).trim(), wp);
+            byLegacyId.set(toCleanString(wp.info.id), wp);
         }
         if (wp?.slug) {
-            bySlug.set(String(wp.slug).trim().toLowerCase(), wp);
+            bySlug.set(toCleanString(wp.slug).toLowerCase(), wp);
         }
     }
 
-    const targetItems = onlyId
-        ? legacyItems.filter((item) => item.legacyId === String(onlyId).trim())
+    const targetId = toCleanString(onlyId);
+    const targetItems = targetId
+        ? legacyItems.filter((item) => toCleanString(item.legacyId) === targetId)
         : legacyItems;
+
+    if (targetId) {
+        log?.info?.(`Lọc theo --id=${targetId}: tìm thấy ${targetItems.length}/${legacyItems.length} thương hiệu.`);
+        if (targetItems.length === 0) {
+            log?.warn?.(`Không tìm thấy thương hiệu có ID=${targetId} trong dữ liệu website cũ.`);
+        }
+    }
 
     const toCreate = [];
     const toUpdate = [];
@@ -64,8 +78,8 @@ function stepDiff(legacyItems = [], wpItems = [], { outputFile, onlyId = null, f
 
     for (const legacy of targetItems) {
         const matched =
-            byLegacyId.get(legacy.legacyId) ||
-            bySlug.get(legacy.slug.toLowerCase()) ||
+            byLegacyId.get(toCleanString(legacy.legacyId)) ||
+            bySlug.get(toCleanString(legacy.slug).toLowerCase()) ||
             null;
 
         if (!matched) {
@@ -119,11 +133,32 @@ function stepDiff(legacyItems = [], wpItems = [], { outputFile, onlyId = null, f
     };
 
     if (outputFile) {
-        saveJson(outputFile, diffResult);
+        writeJsonAtomic(outputFile, diffResult);
+        log?.dim?.(`Đã lưu báo cáo diff tại: ${outputFile}`);
     }
 
-    log?.info?.(
-        `Kết quả diff: tạo mới=${toCreate.length}, cập nhật=${toUpdate.length}, bỏ qua=${skipped.length}`
+    if (toUpdate.length > 0) {
+        log?.info?.(`Chi tiết ${toUpdate.length} thương hiệu cần cập nhật:`);
+        for (const item of toUpdate) {
+            const diffText = item.changes
+                .map((c) => `${c.field}: "${c.from}" -> "${c.to}"`)
+                .join(' | ');
+            log?.dim?.(`~ #${item.legacyId} ${item.name} (WP #${item.databaseId}): ${diffText}`);
+        }
+    }
+
+    if (toCreate.length > 0) {
+        const preview = toCreate
+            .slice(0, 10)
+            .map((c) => `#${c.legacyId} ${c.name} (${c.slug})`)
+            .join(', ');
+        const more = toCreate.length > 10 ? ` ... (+${toCreate.length - 10} thương hiệu khác)` : '';
+        log?.dim?.(`+ Danh sách tạo mới (${toCreate.length}): ${preview}${more}`);
+    }
+
+    const elapsed = formatDuration(performance.now() - startedAt);
+    log?.success?.(
+        `Hoàn tất Bước 3: Tạo mới=${toCreate.length} | Cập nhật=${toUpdate.length} | Không đổi=${skipped.length} [${elapsed}]`
     );
 
     return diffResult;

@@ -1,60 +1,90 @@
-const fs = require('fs');
-const path = require('path');
-const rawConfig = require('../../../config/env');
-const retryUtil = require('../../../core/retry');
+const { PUSH_DELAY_MS } = require('../../../config/env');
+const { readJsonSafe, writeJsonAtomic, toCleanString, formatDuration } = require('../../../core/transform');
+const { sleep } = require('../../../core/retry');
 const { createWpBrand, updateWpBrand } = require('../product-brand-client');
 const { buildBrandMutationInput } = require('../product-brand-mapper');
 
-const config = rawConfig?.config || rawConfig || {};
-const withRetry =
-    retryUtil?.withRetry ||
-    retryUtil?.retryAsync ||
-    (typeof retryUtil === 'function' ? retryUtil : null);
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function saveJson(filePath, data) {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
-}
-
 function loadExistingLegacyMap(checkpointFile) {
-    if (!checkpointFile || !fs.existsSync(checkpointFile)) {
+    const parsed = readJsonSafe(checkpointFile, null);
+    if (!parsed || typeof parsed !== 'object') {
         return {};
     }
 
-    try {
-        const parsed = JSON.parse(fs.readFileSync(checkpointFile, 'utf8'));
-        if (parsed && typeof parsed.byLegacyId === 'object' && parsed.byLegacyId !== null) {
-            return { ...parsed.byLegacyId };
-        }
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            const map = {};
-            for (const [key, val] of Object.entries(parsed)) {
-                if (/^\d+$/.test(key) && v && typeof v === 'object') {
-                    map[key] = val;
-                }
+    if (parsed.byLegacyId && typeof parsed.byLegacyId === 'object' && !Array.isArray(parsed.byLegacyId)) {
+        return { ...parsed.byLegacyId };
+    }
+
+    if (!Array.isArray(parsed)) {
+        const map = {};
+        for (const [key, val] of Object.entries(parsed)) {
+            if (/^\d+$/.test(key) && val && typeof val === 'object') {
+                map[key] = val;
             }
-            return map;
         }
-    } catch (_) {
-        return {};
+        return map;
     }
 
     return {};
 }
 
+function loadCompletedPushIds(pushCheckpointFile, resetPush = false) {
+    if (resetPush) return new Set();
+    const prev = readJsonSafe(pushCheckpointFile, null);
+    if (!prev || prev.dryRun) return new Set();
+
+    const doneIds = new Set();
+    for (const item of [...(prev.created || []), ...(prev.updated || [])]) {
+        if (item?.legacyId) {
+            doneIds.add(toCleanString(item.legacyId));
+        }
+    }
+    return doneIds;
+}
+
 async function stepPushWp(
     diffResult,
-    { dryRun = false, limit = null, pushCheckpointFile = null, sharedCheckpointFile = null, log } = {}
+    {
+        dryRun = false,
+        onlyMode = '',
+        limit = 0,
+        resetPush = false,
+        debugPayload = false,
+        pushCheckpointFile = null,
+        sharedCheckpointFile = null,
+        log,
+    } = {}
 ) {
-    const rawQueue = [...(diffResult?.toCreate || []), ...(diffResult?.toUpdate || [])];
-    const queue = Number(limit) > 0 ? rawQueue.slice(0, Number(limit)) : rawQueue;
-    const skipped = diffResult?.skipped || [];
-    const delayMs = Number(config.PUSH_DELAY_MS ?? process.env.PUSH_DELAY_MS ?? 150);
+    const startedAt = performance.now();
+    const modeLabel = dryRun ? 'DRY-RUN (Mô phỏng)' : 'LIVE (Ghi lên WordPress)';
+    log?.step?.(4, `Đồng bộ thương hiệu lên WordPress CMS [${modeLabel}]`);
+
+    const normalizedMode = toCleanString(onlyMode).toLowerCase();
+    let rawQueue = [];
+    if (normalizedMode === 'create') {
+        rawQueue = [...(diffResult?.toCreate || [])];
+        log?.info?.(`Chế độ --mode=create: chỉ xử lý ${rawQueue.length} thương hiệu tạo mới.`);
+    } else if (normalizedMode === 'update') {
+        rawQueue = [...(diffResult?.toUpdate || [])];
+        log?.info?.(`Chế độ --mode=update: chỉ xử lý ${rawQueue.length} thương hiệu cập nhật.`);
+    } else {
+        rawQueue = [...(diffResult?.toCreate || []), ...(diffResult?.toUpdate || [])];
+    }
+
+    const completedIds = dryRun ? new Set() : loadCompletedPushIds(pushCheckpointFile, resetPush);
+    if (completedIds.size > 0) {
+        log?.info?.(
+            `Phát hiện push-checkpoint trước đó (${completedIds.size} thương hiệu đã đồng bộ). Dùng --reset-push nếu muốn đẩy lại từ đầu.`
+        );
+    }
+
+    const pendingQueue = rawQueue.filter((item) => !completedIds.has(toCleanString(item.legacyId)));
+    const resumedSkippedCount = rawQueue.length - pendingQueue.length;
+    const queue = Number(limit) > 0 ? pendingQueue.slice(0, Number(limit)) : pendingQueue;
+    const diffSkipped = diffResult?.skipped || [];
+    const delayMs = Number(PUSH_DELAY_MS ?? 250);
 
     const byLegacyId = loadExistingLegacyMap(sharedCheckpointFile);
-    for (const item of skipped) {
+    for (const item of diffSkipped) {
         if (item?.legacyId) {
             byLegacyId[item.legacyId] = {
                 legacyId: item.legacyId,
@@ -70,11 +100,12 @@ async function stepPushWp(
     const report = {
         syncedAt: new Date().toISOString(),
         dryRun: Boolean(dryRun),
+        mode: normalizedMode || 'all',
         summary: {
             totalQueued: queue.length,
             created: 0,
             updated: 0,
-            skipped: skipped.length,
+            skipped: diffSkipped.length + resumedSkippedCount,
             failed: 0,
         },
         created: [],
@@ -84,11 +115,34 @@ async function stepPushWp(
     };
 
     if (dryRun) {
-        log?.info?.(
-            `[DRY-RUN] Sẽ tạo mới ${diffResult?.toCreate?.length || 0}, cập nhật ${diffResult?.toUpdate?.length || 0} thương hiệu.`
+        log?.warn?.(
+            `[DRY-RUN] Không ghi dữ liệu lên WordPress. Hàng đợi dự kiến: ${queue.length} thương hiệu (Tạo mới: ${diffResult?.toCreate?.length || 0}, Cập nhật: ${diffResult?.toUpdate?.length || 0}).`
         );
+        for (let i = 0; i < queue.length; i += 1) {
+            const item = queue[i];
+            const isUpdate = item.action === 'update';
+            const input = buildBrandMutationInput(
+                item.data,
+                isUpdate ? item.wpId : null,
+                isUpdate ? item.existingWp : null
+            );
+            const tag = isUpdate ? 'UPDATE' : 'CREATE';
+            const imgInfo = input.image?.src ? `image="${input.image.src}"` : 'image=none';
+            log?.dim?.(`[${i + 1}/${queue.length}] [${tag}] #${item.legacyId} ${item.name} (slug: ${item.slug}) | ${imgInfo}`);
+            if (debugPayload) {
+                log?.dim?.(JSON.stringify(input, null, 2));
+            }
+        }
         if (pushCheckpointFile) {
-            saveJson(pushCheckpointFile, report);
+            writeJsonAtomic(pushCheckpointFile, report);
+        }
+        return report;
+    }
+
+    if (queue.length === 0) {
+        log?.skip?.('Không có thương hiệu mới hoặc thay đổi nào cần đẩy lên WordPress.');
+        if (sharedCheckpointFile) {
+            writeJsonAtomic(sharedCheckpointFile, report);
         }
         return report;
     }
@@ -96,6 +150,7 @@ async function stepPushWp(
     for (let i = 0; i < queue.length; i += 1) {
         const item = queue[i];
         const isUpdate = item.action === 'update';
+        const prefix = `[${i + 1}/${queue.length}]`;
 
         try {
             const input = buildBrandMutationInput(
@@ -103,15 +158,25 @@ async function stepPushWp(
                 isUpdate ? item.wpId : null,
                 isUpdate ? item.existingWp : null
             );
-            const execute = () => (isUpdate ? updateWpBrand(input) : createWpBrand(input));
-            const saved = typeof withRetry === 'function' ? await withRetry(execute) : await execute();
+
+            if (debugPayload) {
+                log?.dim?.(`${prefix} GraphQL Input (#${item.legacyId} ${item.name}):\n${JSON.stringify(input, null, 2)}`);
+            }
+
+            const saved = isUpdate
+                ? await updateWpBrand(input, { logger: log })
+                : await createWpBrand(input, { logger: log });
+
+            if (!saved?.databaseId && !saved?.id) {
+                throw new Error('WPGraphQL không trả về thông tin productBrand sau khi lưu.');
+            }
 
             const record = {
                 legacyId: item.legacyId,
-                wpId: saved?.id || item.wpId || null,
-                databaseId: Number(saved?.databaseId || item.databaseId) || null,
-                name: saved?.name || item.name,
-                slug: saved?.slug || item.slug,
+                wpId: saved.id || item.wpId || null,
+                databaseId: Number(saved.databaseId || item.databaseId) || null,
+                name: saved.name || item.name,
+                slug: saved.slug || item.slug,
                 syncedAt: new Date().toISOString(),
             };
 
@@ -120,14 +185,19 @@ async function stepPushWp(
             if (isUpdate) {
                 report.updated.push({ ...record, changes: item.changes || [] });
                 report.summary.updated += 1;
-                log?.info?.(
-                    `[${i + 1}/${queue.length}] Cập nhật brand #${item.legacyId} (${item.name}) -> WP #${record.databaseId}`
+                log?.success?.(
+                    `${prefix} Cập nhật #${item.legacyId} "${item.name}" -> WP #${record.databaseId} (${record.slug})`
                 );
+                const changedFields = (item.changes || []).map((c) => c.field).join(', ');
+                if (changedFields) {
+                    log?.dim?.(`Trường đã cập nhật: ${changedFields}`);
+                }
             } else {
                 report.created.push(record);
                 report.summary.created += 1;
-                log?.info?.(
-                    `[${i + 1}/${queue.length}] Tạo mới brand #${item.legacyId} (${item.name}) -> WP #${record.databaseId}`
+                const imgNote = input.image?.src ? 'kèm ảnh đại diện' : 'không ảnh';
+                log?.success?.(
+                    `${prefix} Tạo mới #${item.legacyId} "${item.name}" -> WP #${record.databaseId} (${record.slug}, ${imgNote})`
                 );
             }
         } catch (err) {
@@ -140,15 +210,15 @@ async function stepPushWp(
                 error: message,
             });
             report.summary.failed += 1;
-            log?.error?.(`[${i + 1}/${queue.length}] Lỗi brand #${item.legacyId} (${item.name}): ${message}`);
+            log?.error?.(`${prefix} Lỗi #${item.legacyId} "${item.name}": ${message}`, err);
         }
 
         report.syncedAt = new Date().toISOString();
         if (pushCheckpointFile) {
-            saveJson(pushCheckpointFile, report);
+            writeJsonAtomic(pushCheckpointFile, report);
         }
         if (sharedCheckpointFile) {
-            saveJson(sharedCheckpointFile, report);
+            writeJsonAtomic(sharedCheckpointFile, report);
         }
 
         if (i < queue.length - 1 && delayMs > 0) {
@@ -156,9 +226,10 @@ async function stepPushWp(
         }
     }
 
-    if (queue.length === 0 && sharedCheckpointFile) {
-        saveJson(sharedCheckpointFile, report);
-    }
+    const elapsed = formatDuration(performance.now() - startedAt);
+    log?.info?.(
+        `Hoàn tất Bước 4 [${elapsed}]: Tạo mới=${report.summary.created}, Cập nhật=${report.summary.updated}, Bỏ qua=${report.summary.skipped}, Lỗi=${report.summary.failed}`
+    );
 
     return report;
 }
