@@ -151,18 +151,39 @@ async function ensureGraphQLAuthenticated(logger = null, forceLogin = false) {
     );
 }
 
-async function graphqlRequest(query, variables = {}, { logger = null, label = 'WPGraphQL', timeoutMs = 180000 } = {}) {
+async function graphqlRequest(
+    query,
+    variables = {},
+    {
+        logger = null,
+        label = 'WPGraphQL',
+        timeoutMs = 180000,
+        retries,
+        retryAttempts,
+        maxAttempts,
+    } = {}
+) {
+    const retryOptions = {
+        logger,
+        label,
+        onBeforeRetry: async (err) => {
+            if (/expired token|invalid-secret-key|not authorized/i.test(err.message)) {
+                await ensureGraphQLAuthenticated(logger, true);
+            }
+        },
+    };
+
+    if (typeof retries === 'number') {
+        retryOptions.maxRetries = Math.max(0, retries);
+    } else if (typeof retryAttempts === 'number') {
+        retryOptions.maxRetries = Math.max(0, retryAttempts);
+    } else if (typeof maxAttempts === 'number') {
+        retryOptions.maxRetries = Math.max(0, maxAttempts - 1);
+    }
+
     return withRetry(
         async () => rawGraphqlCall(query, variables, { timeoutMs }),
-        {
-            logger,
-            label,
-            onBeforeRetry: async (err) => {
-                if (/expired token|invalid-secret-key|not authorized/i.test(err.message)) {
-                    await ensureGraphQLAuthenticated(logger, true);
-                }
-            },
-        }
+        retryOptions
     );
 }
 
@@ -173,7 +194,7 @@ const GET_TAXONOMIES_QUERY = `
       nodes {
         databaseId
         slug
-        fitgearLegacyProductCategoryMeta {
+        fitgear9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8 {
           info { id }
         }
       }
@@ -210,7 +231,7 @@ async function fetchTaxonomyLookupFromWp(logger = null) {
 
             if (hasMoreCat && data?.productCategories) {
                 for (const node of data.productCategories.nodes || []) {
-                    const legacyId = String(node?.fitgearLegacyProductCategoryMeta?.info?.id || '').trim();
+                    const legacyId = String(node?.fitgear9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8?.info?.id || '').trim();
                     if (legacyId && node.databaseId) {
                         categoryMap[legacyId] = Number(node.databaseId);
                     }

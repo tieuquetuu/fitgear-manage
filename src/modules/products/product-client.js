@@ -163,6 +163,27 @@ const GET_PRODUCTS_BY_LEGACY_IDS_QUERY = `
   }
 `;
 
+const GET_PRODUCTS_SUMMARY_BY_LEGACY_IDS_QUERY = `
+  query GetProductsSummaryByLegacyIds($first: Int!, $legacyIds: [String]!) {
+    products(
+      first: $first
+      where: { fitgearLegacyProductMeta: { id: $legacyIds } }
+    ) {
+      nodes {
+        id
+        databaseId
+        name
+        slug
+        fitgearLegacyProductMeta {
+          info {
+            id
+          }
+        }
+      }
+    }
+  }
+`;
+
 const CREATE_PRODUCT_MUTATION = `
   mutation CreateProduct($input: CreateProductInput!) {
     createProduct(input: $input) {
@@ -228,6 +249,22 @@ function extractRowsArray(payload) {
     if (Array.isArray(payload?.rows)) return payload.rows;
     if (Array.isArray(payload?.data)) return payload.data;
     return [];
+}
+
+function isUncertainCreateTimeoutError(err) {
+    const message = String(err?.message || err || '');
+    const code = String(err?.code || err?.cause?.code || '');
+    const combined = `${code} ${message}`;
+
+    return (
+        /\b(?:502|503|504)\b/i.test(combined) ||
+        /gateway\s*time-?out|bad\s*gateway|service\s*unavailable/i.test(combined) ||
+        /ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_CONNECT_TIMEOUT/i.test(
+            combined
+        ) ||
+        /socket\s*hang\s*up|fetch\s*failed|network\s*error|timeout|aborted/i.test(combined) ||
+        /đã tồn tại trên hệ thống/i.test(combined)
+    );
 }
 
 async function fetchLegacyProductsRaw({ onlyId = '', limit = 0, logger = null } = {}) {
@@ -310,18 +347,84 @@ async function fetchWpProductByLegacyId(legacyId, { logger = null } = {}) {
     }
 }
 
-async function fetchWpProductsByLegacyIds(legacyIds = [], { batchSize = 50, logger = null } = {}) {
+async function fetchWpProductsByLegacyIds(legacyIds = [], { batchSize = 8, logger = null } = {}) {
+    const uniqueIds = [...new Set(legacyIds.map((id) => String(id || '').trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return [];
+
+    const safeBatchSize = Math.max(1, Math.min(Number(batchSize) || 8, 8));
+
+    async function fetchChunkWithAdaptiveSplit(chunk) {
+        if (chunk.length === 0) return [];
+
+        const first = Math.max(chunk.length * 2, 16);
+        try {
+            const data = await graphqlRequest(
+                GET_PRODUCTS_BY_LEGACY_IDS_QUERY,
+                { first, legacyIds: chunk },
+                {
+                    logger,
+                    label: `FetchWpProductsByLegacyIds(batch=${chunk.length})`,
+                    timeoutMs: 45000,
+                    retries: chunk.length > 1 ? 0 : 1,
+                }
+            );
+            return Array.isArray(data?.products?.nodes) ? data.products.nodes : [];
+        } catch (err) {
+            const isGatewayOrTimeout = /\b(?:502|503|504)\b|timeout|aborted|socket\s*hang\s*up/i.test(
+                String(err?.message || '')
+            );
+
+            if (isGatewayOrTimeout && chunk.length > 1) {
+                const mid = Math.ceil(chunk.length / 2);
+                logger?.warn?.(
+                    `Batch ${chunk.length} sản phẩm gây quá tải PHP-FPM (${err.message.split('\n')[0]}) -> tự động chia nhỏ thành ${mid} + ${chunk.length - mid}...`
+                );
+                const leftNodes = await fetchChunkWithAdaptiveSplit(chunk.slice(0, mid));
+                const rightNodes = await fetchChunkWithAdaptiveSplit(chunk.slice(mid));
+                return [...leftNodes, ...rightNodes];
+            }
+
+            if (chunk.length === 1) {
+                logger?.warn?.(
+                    `Truy vấn batch 1 ID (#${chunk[0]}) lỗi -> chuyển sang truy vấn đơn lẻ LEGACY_PRODUCT_ID...`
+                );
+                const singleNode = await fetchWpProductByLegacyId(chunk[0], { logger });
+                return singleNode ? [singleNode] : [];
+            }
+
+            throw err;
+        }
+    }
+
+    const allNodes = [];
+    for (let i = 0; i < uniqueIds.length; i += safeBatchSize) {
+        const batch = uniqueIds.slice(i, i + safeBatchSize);
+        const nodes = await fetchChunkWithAdaptiveSplit(batch);
+        allNodes.push(...nodes);
+    }
+
+    return allNodes;
+}
+
+async function fetchWpProductsSummaryByLegacyIds(
+    legacyIds = [],
+    { batchSize = 20, logger = null } = {}
+) {
     const uniqueIds = [...new Set(legacyIds.map((id) => String(id || '').trim()).filter(Boolean))];
     if (uniqueIds.length === 0) return [];
 
     const allNodes = [];
     for (let i = 0; i < uniqueIds.length; i += batchSize) {
         const batch = uniqueIds.slice(i, i + batchSize);
-        const first = Math.max(batch.length * 2, 100);
+        const first = Math.max(batch.length * 2, 40);
         const data = await graphqlRequest(
-            GET_PRODUCTS_BY_LEGACY_IDS_QUERY,
+            GET_PRODUCTS_SUMMARY_BY_LEGACY_IDS_QUERY,
             { first, legacyIds: batch },
-            { logger, label: `FetchWpProductsByLegacyIds(batch=${batch.length})`, timeoutMs: 60000 }
+            {
+                logger,
+                label: `FetchWpProductsSummaryByLegacyIds(batch=${batch.length})`,
+                timeoutMs: 45000,
+            }
         );
         const nodes = Array.isArray(data?.products?.nodes) ? data.products.nodes : [];
         allNodes.push(...nodes);
@@ -330,18 +433,48 @@ async function fetchWpProductsByLegacyIds(legacyIds = [], { batchSize = 50, logg
     return allNodes;
 }
 
-async function createWpProduct(input, { logger = null } = {}) {
+async function createWpProduct(input, { logger = null, timeoutMs = 180000 } = {}) {
     const legacyId = input?.fitgearLegacyProductMeta?.info?.id || '';
     const label = `CreateProduct(#${legacyId}: ${input?.name || ''})`;
-    const data = await graphqlRequest(CREATE_PRODUCT_MUTATION, { input }, { logger, label });
-    return data?.createProduct?.product || null;
+
+    try {
+        const data = await graphqlRequest(
+            CREATE_PRODUCT_MUTATION,
+            { input },
+            {
+                logger,
+                label,
+                timeoutMs,
+                maxAttempts: 1,
+                retries: 0,
+                retryAttempts: 0,
+            }
+        );
+        return data?.createProduct?.product || null;
+    } catch (err) {
+        if (isUncertainCreateTimeoutError(err)) {
+            err.isDeferredCreateCandidate = true;
+        }
+        throw err;
+    }
 }
 
-async function updateWpProduct(input, { logger = null } = {}) {
+async function updateWpProduct(input, { logger = null, timeoutMs = 180000 } = {}) {
     const legacyId = input?.fitgearLegacyProductMeta?.info?.id || '';
     const targetId = input?.id || '';
     const label = `UpdateProduct(#${legacyId} -> WP #${targetId}: ${input?.name || ''})`;
-    const data = await graphqlRequest(UPDATE_PRODUCT_MUTATION, { input }, { logger, label });
+    const data = await graphqlRequest(
+        UPDATE_PRODUCT_MUTATION,
+        { input },
+        {
+            logger,
+            label,
+            timeoutMs,
+            maxAttempts: 1,
+            retries: 0,
+            retryAttempts: 0,
+        }
+    );
     return data?.updateProduct?.product || null;
 }
 
@@ -349,8 +482,10 @@ module.exports = {
     GET_PRODUCTS_PAGE_QUERY,
     GET_PRODUCT_BY_LEGACY_ID_QUERY,
     GET_PRODUCTS_BY_LEGACY_IDS_QUERY,
+    GET_PRODUCTS_SUMMARY_BY_LEGACY_IDS_QUERY,
     CREATE_PRODUCT_MUTATION,
     UPDATE_PRODUCT_MUTATION,
+    isUncertainCreateTimeoutError,
     fetchLegacyProductsRaw,
     fetchLegacyProductSizes,
     fetchLegacyProductColors,
@@ -358,6 +493,7 @@ module.exports = {
     fetchWpProductsPage,
     fetchWpProductByLegacyId,
     fetchWpProductsByLegacyIds,
+    fetchWpProductsSummaryByLegacyIds,
     createWpProduct,
     updateWpProduct,
 };

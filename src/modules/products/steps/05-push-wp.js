@@ -1,16 +1,22 @@
 const { PUSH_DELAY_MS } = require('../../../config/env');
 const { readJsonSafe, writeJsonAtomic, toCleanString, formatDuration } = require('../../../core/transform');
 const { sleep } = require('../../../core/retry');
+const { syncProductImagesBatch } = require('../../../services/media-sync');
 const {
-    fetchWpProductsByLegacyIds,
+    fetchWpProductByLegacyId,
+    fetchWpProductsSummaryByLegacyIds,
     createWpProduct,
     updateWpProduct,
+    isUncertainCreateTimeoutError,
 } = require('../product-client');
 const {
     mapWpProduct,
     buildCreateProductInput,
     buildUpdateProductInput,
 } = require('../product-mapper');
+
+const DEFERRED_STABILIZE_MIN_MS = 15000;
+const MEDIA_UPLOAD_CONCURRENCY = 4;
 
 function loadExistingLegacyMap(checkpointFile) {
     const parsed = readJsonSafe(checkpointFile, null);
@@ -49,6 +55,32 @@ function loadCompletedPushIds(pushCheckpointFile, resetPush = false) {
     return doneIds;
 }
 
+async function resolveInputImagesWithMediaSync(input, { legacyId = '', dryRun = false, log = null } = {}) {
+    if (!input || !Array.isArray(input.images) || input.images.length === 0) {
+        return { stats: null };
+    }
+
+    const { images, stats } = await syncProductImagesBatch(input.images, {
+        dryRun,
+        concurrency: MEDIA_UPLOAD_CONCURRENCY,
+        logger: log,
+    });
+
+    if (images.length > 0) {
+        input.images = images;
+    } else {
+        delete input.images;
+    }
+
+    if (!dryRun && stats && (stats.uploaded > 0 || stats.failed > 0)) {
+        log?.dim?.(
+            `Ảnh #${legacyId}: tổng=${stats.total}, tải mới=${stats.uploaded}, từ cache=${stats.cached}, lỗi=${stats.failed}`
+        );
+    }
+
+    return { stats };
+}
+
 async function resolveCreateQueueDuplicates(queue, { dryRun = false, log = null } = {}) {
     const createItems = queue.filter((item) => item.action === 'create');
     if (createItems.length === 0) {
@@ -59,7 +91,10 @@ async function resolveCreateQueueDuplicates(queue, { dryRun = false, log = null 
     let existingNodes = [];
 
     try {
-        existingNodes = await fetchWpProductsByLegacyIds(createIds, { batchSize: 50, logger: log });
+        existingNodes = await fetchWpProductsSummaryByLegacyIds(createIds, {
+            batchSize: 20,
+            logger: log,
+        });
     } catch (err) {
         log?.warn?.(`Không thể chạy pre-check trùng legacyId trước khi tạo mới: ${err.message}`);
         return queue;
@@ -103,12 +138,61 @@ async function resolveCreateQueueDuplicates(queue, { dryRun = false, log = null 
     });
 }
 
+async function reconcileRecoveredProduct(
+    deferredItem,
+    existingNode,
+    { categoryMap, brandMap, skipMeta, log }
+) {
+    const existingWp = mapWpProduct(existingNode);
+    const targetDatabaseId = Number(existingWp.databaseId) || 0;
+    if (!targetDatabaseId) {
+        throw new Error(`Không xác định được databaseId hợp lệ cho sản phẩm #${deferredItem.legacyId}`);
+    }
+
+    const syncInput = await buildUpdateProductInput(
+        deferredItem.data,
+        targetDatabaseId,
+        existingWp,
+        {
+            categoryMap,
+            brandMap,
+            force: true,
+            dryRun: false,
+            skipMeta,
+            logger: log,
+        }
+    );
+
+    const hasExistingMedia =
+        Boolean(existingNode?.image?.databaseId) ||
+        (Array.isArray(existingNode?.galleryImages?.nodes) && existingNode.galleryImages.nodes.length > 0);
+
+    if (hasExistingMedia) {
+        delete syncInput.images;
+    } else if (Array.isArray(syncInput.images) && syncInput.images.length > 0) {
+        await resolveInputImagesWithMediaSync(syncInput, {
+            legacyId: deferredItem.legacyId,
+            dryRun: false,
+            log,
+        });
+    }
+
+    const saved = await updateWpProduct(syncInput, { logger: log });
+    return {
+        wpId: saved?.id || existingWp.wpId || null,
+        databaseId: Number(saved?.databaseId || targetDatabaseId) || null,
+        name: saved?.name || existingWp.name || deferredItem.name,
+        slug: saved?.slug || existingWp.slug || deferredItem.slug,
+    };
+}
+
 async function stepPushWp(
     diffResult,
     {
         dryRun = false,
         force = false,
         onlyMode = '',
+        onlyId = '',
         limit = 0,
         resetPush = false,
         debugPayload = false,
@@ -140,6 +224,12 @@ async function stepPushWp(
         rawQueue = [...(diffResult?.toCreate || []), ...(diffResult?.toUpdate || [])];
     }
 
+    const cleanOnlyId = toCleanString(onlyId);
+    if (cleanOnlyId) {
+        rawQueue = rawQueue.filter((item) => toCleanString(item.legacyId) === cleanOnlyId);
+        log?.info?.(`Lọc bước push theo --id=${cleanOnlyId}: còn ${rawQueue.length} sản phẩm.`);
+    }
+
     const completedIds = dryRun || force ? new Set() : loadCompletedPushIds(pushCheckpointFile, resetPush);
     if (completedIds.size > 0) {
         log?.info?.(
@@ -153,7 +243,9 @@ async function stepPushWp(
 
     const queue = await resolveCreateQueueDuplicates(slicedQueue, { dryRun, log });
 
-    const diffSkipped = diffResult?.skipped || [];
+    const diffSkipped = cleanOnlyId
+        ? (diffResult?.skipped || []).filter((item) => toCleanString(item.legacyId) === cleanOnlyId)
+        : diffResult?.skipped || [];
     const delayMs = Number(PUSH_DELAY_MS ?? 250);
 
     const byLegacyId = loadExistingLegacyMap(sharedCheckpointFile);
@@ -188,6 +280,16 @@ async function stepPushWp(
         byLegacyId,
     };
 
+    const persistReport = () => {
+        report.syncedAt = new Date().toISOString();
+        if (pushCheckpointFile) {
+            writeJsonAtomic(pushCheckpointFile, report);
+        }
+        if (sharedCheckpointFile) {
+            writeJsonAtomic(sharedCheckpointFile, report);
+        }
+    };
+
     if (dryRun) {
         log?.warn?.(
             `[DRY-RUN] Không ghi dữ liệu lên WordPress. Hàng đợi dự kiến: ${queue.length} sản phẩm.`
@@ -213,11 +315,19 @@ async function stepPushWp(
                     logger: log,
                 });
 
+            const { stats } = await resolveInputImagesWithMediaSync(input, {
+                legacyId: item.legacyId,
+                dryRun: true,
+                log,
+            });
+
             const tag = isUpdate
                 ? `${force ? 'UPDATE-FORCE' : 'UPDATE'} WP #${targetDatabaseId}`
                 : 'CREATE';
             const taxNote = `cats=[${(input.categories || []).join(',')}] brands=[${(input.brands || []).join(',')}]`;
-            const imgNote = input.images ? `images=${input.images.length}` : 'images=none';
+            const imgNote = stats
+                ? `images=${input.images?.length || 0} (cache=${stats.cached}, new=${stats.uploaded})`
+                : 'images=none';
             log?.dim?.(`[${i + 1}/${queue.length}] [${tag}] #${item.legacyId} ${item.name} | ${taxNote} | ${imgNote}`);
             if (debugPayload) {
                 log?.dim?.(JSON.stringify(input, null, 2));
@@ -236,6 +346,8 @@ async function stepPushWp(
         }
         return report;
     }
+
+    const deferredCreateQueue = [];
 
     for (let i = 0; i < queue.length; i += 1) {
         const item = queue[i];
@@ -261,6 +373,12 @@ async function stepPushWp(
                     skipMeta,
                     logger: log,
                 });
+
+            await resolveInputImagesWithMediaSync(input, {
+                legacyId: item.legacyId,
+                dryRun: false,
+                log,
+            });
 
             if (debugPayload) {
                 log?.dim?.(
@@ -310,28 +428,180 @@ async function stepPushWp(
         } catch (err) {
             const itemElapsed = formatDuration(performance.now() - itemStartedAt);
             const message = err?.message || String(err);
-            report.failed.push({
-                action: item.action,
-                legacyId: item.legacyId,
-                name: item.name,
-                slug: item.slug,
-                duration: itemElapsed,
-                error: message,
-            });
-            report.summary.failed += 1;
-            log?.error?.(`${prefix} Lỗi #${item.legacyId} "${item.name}" [${itemElapsed}]: ${message}`, err);
+
+            if (!isUpdate && (err?.isDeferredCreateCandidate || isUncertainCreateTimeoutError(err))) {
+                log?.warn?.(
+                    `${prefix} Tạm hoãn #${item.legacyId} "${item.name}" [${itemElapsed}] do lỗi mạng/timeout (${message}) -> chuyển sang hậu kiểm cuối phiên.`
+                );
+                deferredCreateQueue.push({
+                    ...item,
+                    deferredAt: Date.now(),
+                    initialError: message,
+                });
+            } else {
+                report.failed.push({
+                    action: item.action,
+                    legacyId: item.legacyId,
+                    name: item.name,
+                    slug: item.slug,
+                    duration: itemElapsed,
+                    error: message,
+                });
+                report.summary.failed += 1;
+                log?.error?.(`${prefix} Lỗi #${item.legacyId} "${item.name}" [${itemElapsed}]: ${message}`, err);
+            }
         }
 
-        report.syncedAt = new Date().toISOString();
-        if (pushCheckpointFile) {
-            writeJsonAtomic(pushCheckpointFile, report);
-        }
-        if (sharedCheckpointFile) {
-            writeJsonAtomic(sharedCheckpointFile, report);
-        }
+        persistReport();
 
         if (i < queue.length - 1 && delayMs > 0) {
             await sleep(delayMs);
+        }
+    }
+
+    if (deferredCreateQueue.length > 0) {
+        log?.info?.(
+            `Bắt đầu hậu kiểm ${deferredCreateQueue.length} sản phẩm tạm hoãn sau lỗi mạng/timeout...`
+        );
+
+        for (let d = 0; d < deferredCreateQueue.length; d += 1) {
+            const deferredItem = deferredCreateQueue[d];
+            const defPrefix = `[Hậu kiểm ${d + 1}/${deferredCreateQueue.length}]`;
+            const defStartedAt = performance.now();
+
+            const waitSinceTimeout = Date.now() - deferredItem.deferredAt;
+            if (waitSinceTimeout < DEFERRED_STABILIZE_MIN_MS) {
+                const remainMs = DEFERRED_STABILIZE_MIN_MS - waitSinceTimeout;
+                log?.dim?.(
+                    `${defPrefix} Đợi thêm ${formatDuration(remainMs)} để tiến trình PHP ngầm của #${deferredItem.legacyId} hoàn tất...`
+                );
+                await sleep(remainMs);
+            }
+
+            try {
+                const existingNode = await fetchWpProductByLegacyId(deferredItem.legacyId, {
+                    logger: log,
+                });
+
+                if (existingNode) {
+                    log?.info?.(
+                        `${defPrefix} Phát hiện #${deferredItem.legacyId} "${deferredItem.name}" đã tồn tại trên CMS (WP #${existingNode.databaseId}) -> gọi updateProduct để đồng bộ đầy đủ trường.`
+                    );
+
+                    const synced = await reconcileRecoveredProduct(deferredItem, existingNode, {
+                        categoryMap,
+                        brandMap,
+                        skipMeta,
+                        log,
+                    });
+
+                    const defElapsed = formatDuration(performance.now() - defStartedAt);
+                    const record = {
+                        legacyId: deferredItem.legacyId,
+                        wpId: synced.wpId,
+                        databaseId: synced.databaseId,
+                        name: synced.name,
+                        slug: synced.slug,
+                        recoveredAfterTimeout: true,
+                        duration: defElapsed,
+                        syncedAt: new Date().toISOString(),
+                    };
+
+                    byLegacyId[deferredItem.legacyId] = record;
+                    report.created.push(record);
+                    report.summary.created += 1;
+                    log?.success?.(
+                        `${defPrefix} Khôi phục & đồng bộ đủ trường #${deferredItem.legacyId} "${deferredItem.name}" -> WP #${record.databaseId} (${record.slug}) [${defElapsed}]`
+                    );
+                } else {
+                    log?.info?.(
+                        `${defPrefix} Xác nhận #${deferredItem.legacyId} "${deferredItem.name}" chưa tồn tại trên CMS -> thực hiện tạo mới lại (createProduct).`
+                    );
+
+                    const retryInput = await buildCreateProductInput(deferredItem.data, {
+                        categoryMap,
+                        brandMap,
+                        dryRun: false,
+                        skipMeta,
+                        logger: log,
+                    });
+
+                    await resolveInputImagesWithMediaSync(retryInput, {
+                        legacyId: deferredItem.legacyId,
+                        dryRun: false,
+                        log,
+                    });
+
+                    let saved = null;
+                    try {
+                        saved = await createWpProduct(retryInput, { logger: log });
+                    } catch (retryErr) {
+                        if (isUncertainCreateTimeoutError(retryErr)) {
+                            await sleep(DEFERRED_STABILIZE_MIN_MS);
+                            const lateNode = await fetchWpProductByLegacyId(deferredItem.legacyId, {
+                                logger: log,
+                            });
+                            if (lateNode) {
+                                saved = await reconcileRecoveredProduct(deferredItem, lateNode, {
+                                    categoryMap,
+                                    brandMap,
+                                    skipMeta,
+                                    log,
+                                });
+                            } else {
+                                throw retryErr;
+                            }
+                        } else {
+                            throw retryErr;
+                        }
+                    }
+
+                    if (!saved?.databaseId && !saved?.id) {
+                        throw new Error('WPGraphQL không trả về thông tin product sau khi tạo lại.');
+                    }
+
+                    const defElapsed = formatDuration(performance.now() - defStartedAt);
+                    const record = {
+                        legacyId: deferredItem.legacyId,
+                        wpId: saved.id || saved.wpId || null,
+                        databaseId: Number(saved.databaseId) || null,
+                        name: saved.name || deferredItem.name,
+                        slug: saved.slug || deferredItem.slug,
+                        retriedAfterTimeout: true,
+                        duration: defElapsed,
+                        syncedAt: new Date().toISOString(),
+                    };
+
+                    byLegacyId[deferredItem.legacyId] = record;
+                    report.created.push(record);
+                    report.summary.created += 1;
+                    log?.success?.(
+                        `${defPrefix} Tạo mới thành công sau hậu kiểm #${deferredItem.legacyId} "${deferredItem.name}" -> WP #${record.databaseId} (${record.slug}) [${defElapsed}]`
+                    );
+                }
+            } catch (err) {
+                const defElapsed = formatDuration(performance.now() - defStartedAt);
+                const message = err?.message || String(err);
+                report.failed.push({
+                    action: 'create',
+                    legacyId: deferredItem.legacyId,
+                    name: deferredItem.name,
+                    slug: deferredItem.slug,
+                    duration: defElapsed,
+                    error: message,
+                });
+                report.summary.failed += 1;
+                log?.error?.(
+                    `${defPrefix} Lỗi #${deferredItem.legacyId} "${deferredItem.name}" [${defElapsed}]: ${message}`,
+                    err
+                );
+            }
+
+            persistReport();
+
+            if (d < deferredCreateQueue.length - 1 && delayMs > 0) {
+                await sleep(delayMs);
+            }
         }
     }
 
