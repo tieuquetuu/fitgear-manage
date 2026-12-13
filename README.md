@@ -65,8 +65,14 @@ fitgear-manage/
 │   ├── newCategories-checkpoint.json
 │   ├── news-checkpoint.json
 │   └── media-checkpoint.json
-├── data/                                 # Dữ liệu JSON trung gian tách riêng theo từng module
+├── data/                                 # Dữ liệu JSON trung gian & checkpoint chi tiết theo từng module
 │   ├── products/
+│   │   ├── legacy-products.json
+│   │   ├── legacy-products-enriched.json
+│   │   ├── wp-products.json
+│   │   ├── products-diff.json
+│   │   ├── variations-checkpoint.json
+│   │   └── push-checkpoint.json
 │   ├── productCategories/
 │   ├── productBrands/
 │   ├── newCategories/
@@ -77,7 +83,16 @@ fitgear-manage/
     ├── core/                             # cli.js, logger.js, retry.js, transform.js
     ├── services/                         # legacy-http.js, wp-graphql.js, media-sync.js
     └── modules/
-        ├── products/                     # Đồng bộ sản phẩm (5 bước)
+        ├── products/                     # Đồng bộ sản phẩm (5 bước: fetch -> variations -> wp -> diff -> push)
+        │   ├── index.js
+        │   ├── product-client.js
+        │   ├── product-mapper.js
+        │   └── steps/
+        │       ├── 01-fetch-legacy.js
+        │       ├── 02-enrich-variations.js
+        │       ├── 03-fetch-wp.js
+        │       ├── 04-diff.js
+        │       └── 05-push-wp.js
         ├── productBrands/                # Đồng bộ thương hiệu sản phẩm (4 bước)
         ├── productCategories/            # Đồng bộ danh mục sản phẩm (4 bước)
         ├── newCategories/                # Đồng bộ danh mục tin tức (4 bước)
@@ -110,12 +125,24 @@ Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa n
 * **Chuẩn hóa trạng thái nhị phân:** Hai trường `info.published` và `info.isSale` được quy đổi đồng nhất 2 chiều về `"0"` / `"1"` khớp với cấu hình ACF Radio trên WordPress.
 * **Bảo toàn `slug` và ảnh đại diện (`thumbnail_id`):** Không ghi đè `slug` khi cập nhật; chỉ gửi `image: { src }` để WordPress tải ảnh về Media Library (chống trùng lặp qua `_fitgear_source_url`) khi thương hiệu trên CMS chưa gắn ảnh đại diện (`thumbnail_id`).
 
-### Đối chiếu dữ liệu cho `products` (`04-diff.js`)
+### Chuẩn hóa & Đối chiếu riêng cho `products` (Pipeline 5 bước)
 
-* **Các trường theo dõi thay đổi:** `regularPrice`, `salePrice`, `hot`, `status`, `stock`, `published`, `homeSale`, `homeSapve`, `warranty`, `meta.content`, `meta.contentKt`, `colors` (kèm thư viện ảnh `files`), và `sizes`.
-* **Bảo toàn nội dung biên tập trên WP:** Bỏ qua so sánh và không ghi đè `Product.description` khi cập nhật (`update`), chỉ cập nhật dữ liệu gốc vào `fitgearLegacyProductMeta`.
-* **Chuẩn hóa so sánh HTML (`content` & `contentKt`):** Loại bỏ tên miền gốc (`fitgearshop.vn` / `WP_BASE_URL`) và các thẻ/thuộc tính định dạng tự động của TinyMCE/ACF (`<tbody>`, `<p>`, `<br />`, `style`, `class`, `loading="lazy"`), giữ nguyên văn bản, cấu trúc bảng thông số và thứ tự URL ảnh `[IMG:...]` để tránh báo lệch giả.
-* **Trích xuất đoạn sai khác (`Diff Preview`):** Khi `content` hoặc `contentKt` có thay đổi thật, file `data/products/products-diff.json` tự động ghi kèm `firstDiffIndex`, `oldSnippet` và `newSnippet` để kiểm tra nhanh nội dung lệch.
+* **Tải biến thể song song (`02-enrich-variations.js`):** Tải đồng thời `sizes`, `colors` và `files` theo từng màu từ web cũ theo `VARIATION_CONCURRENCY` (mặc định `10`), tự động lưu cache vào `data/products/variations-checkpoint.json`.
+* **Chiến lược truy vấn WP thông minh (`03-fetch-wp.js`):**
+  * Khi truyền `--id=<legacyId>`: truy vấn đơn lẻ qua `product(id, idType: LEGACY_PRODUCT_ID)` (`single-legacy-id`).
+  * Khi số lượng sản phẩm <= 200: truy vấn theo lô qua `where: { fitgearLegacyProductMeta: { id: [...] } }` (`batch-where-legacy-ids`).
+  * Khi chạy toàn bộ > 200 sản phẩm: phân trang toàn bộ (`full-pagination`).
+* **Quy tắc map giá, ảnh, thông số & taxonomy (`product-mapper.js`):**
+  * **Giá bán (`regularPrice` & `salePrice`):** Parse độc lập giá hiện tại trên WooCommerce (hỗ trợ cả raw number và chuỗi định dạng tiền tệ); tự động lược bỏ hoặc gửi `salePrice: null` nếu `salePrice >= regularPrice` hoặc `<= 0` trong khi vẫn bảo toàn `info.priceSale` gốc từ Legacy.
+  * **Trích xuất ảnh ưu tiên đa tầng:** Ưu tiên ảnh từ `colors[].files` -> `standaloneFiles` -> `sizes[].thumbnailSrc` -> fallback `info.thumbnailSrc` (tự động loại bỏ ảnh mặc định `logo.png`).
+  * **Bóc tách thông số kỹ thuật:** Tự động parse thẻ `<table>` trong `description.contentKt` thành `attributes` của WooCommerce.
+  * **Ánh xạ Taxonomy:** Đọc ID danh mục (`categories: [Int]`) và thương hiệu (`brands: [Int]`) từ `productCategories-checkpoint.json` / `productBrands-checkpoint.json` (tự động fallback truy vấn trực tiếp WPGraphQL nếu thiếu file checkpoint).
+* **Đối chiếu & bảo toàn nội dung biên tập (`04-diff.js`):**
+  * Theo dõi đồng thời các trường WooCommerce (`regularPrice`, `salePrice`, `stockStatus`, `catalogVisibility`, `featured`, `categories`, `brands`) và toàn bộ metadata trong `fitgearLegacyProductMeta` (`info`, `description`, `google`, `sizes`, `colors`).
+  * **Không ghi đè nội dung biên tập khi cập nhật thường:** Nếu sản phẩm chỉ khác `name`, `description.content` hoặc `description.contentKt`, hệ thống xếp vào nhóm `skipped` (`hasHtmlDiffOnly: true`) kèm `firstDiffIndex`, `oldSnippet`, `newSnippet` trong `products-diff.json` và chỉ ghi đè khi truyền cờ `--force`.
+* **Chống tạo trùng & Resume (`05-push-wp.js`):**
+  * Pre-check lại danh sách `toCreate` trên WordPress trước khi gọi `createProduct`, tự động chuyển sang `updateProduct` (truyền `id` dạng `Int` `databaseId`) nếu ID đã tồn tại.
+  * Lưu tiến độ sau từng sản phẩm vào `data/products/push-checkpoint.json` và `checkpoints/products-checkpoint.json` để hỗ trợ tiếp tục chạy khi bị ngắt giữa chừng (dùng `--reset-push` để đẩy lại từ đầu).
 
 ## 4. Cách sử dụng CLI
 
@@ -129,13 +156,13 @@ node index.js --help
 node index.js products
 
 # Chạy từng bước riêng lẻ của products
-node index.js products --step=fetch
-node index.js products --step=variations --concurrency=5
+node index.js products --step=legacy --limit=10
+node index.js products --step=variations --concurrency=10
 node index.js products --step=variations --reset-variations --id=17192
 node index.js products --step=wp
 node index.js products --step=diff
 node index.js products --step=push --dry-run
-node index.js products --step=push --id=17192
+node index.js products --step=push --id=17192 --reset-push --debug-payload
 
 # Chạy các module danh mục, thương hiệu, tin tức (4 bước: fetch -> wp -> diff -> push)
 node index.js productCategories --dry-run
@@ -156,14 +183,14 @@ node index.js all
 
 | Tham số | Mô tả |
 | :--- | :--- |
-| `--step=<tên_bước>` | Chạy riêng 1 bước (`all`, `fetch`, `variations` *[chỉ products]*, `wp`, `diff`, `push`) |
+| `--step=<tên_bước>` | Chạy riêng 1 bước (`all`, `legacy` *[products]*, `fetch`, `variations` *[products]*, `wp`, `diff`, `push`) |
 | `--dry-run` | Mô phỏng bước `push`, xuất file diff/checkpoint nhưng không ghi lên WordPress |
 | `--mode=create\|update` | Chỉ đẩy nhóm tạo mới hoặc cập nhật ở bước `push` |
 | `--id=<legacyId>` | Chỉ xử lý 1 mã ID cụ thể từ website cũ |
 | `--limit=<số>` | Giới hạn số lượng bản ghi xử lý |
 | `--concurrency=<số>` | Số luồng song song khi lấy biến thể sản phẩm (mặc định: `10`) |
-| `--force` | Ép cập nhật lại bản ghi dù dữ liệu diff không thay đổi và bỏ qua `push-checkpoint` |
-| `--reset` | Xóa checkpoint của module hiện tại và chạy lại từ đầu |
+| `--force` | Ép cập nhật lại toàn bộ trường (kể cả `name`, `description`, `images`, `attributes`) và bỏ qua `push-checkpoint` |
+| `--reset` | Xóa toàn bộ cache/checkpoint của module hiện tại và chạy lại từ đầu |
 | `--reset-variations` | *(products)* Bỏ qua `variations-checkpoint.json`, tải lại biến thể từ web cũ |
 | `--reset-push` | Bỏ qua `push-checkpoint.json` ở bước `push` |
 | `--debug-payload` | In chi tiết JSON GraphQL input trước khi gửi mutation |

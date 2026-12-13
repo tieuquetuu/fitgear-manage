@@ -1,403 +1,476 @@
-const fs = require('fs');
-const { PRODUCT_FILES, SHARED_FILES, WP_BASE_URL } = require('../../../config/env');
+const { SHARED_FILES, PRODUCT_FILES } = require('../../../config/env');
 const {
     readJsonSafe,
     writeJsonAtomic,
+    toCleanString,
     toInt,
     normalizePriceNumber,
-    toFlagString,
-    toStockFlag,
-    normalizeHtmlForCompare,
+    decodeHtmlEntities,
     formatDuration,
 } = require('../../../core/transform');
-const { normalizeLegacyProduct } = require('../product-mapper');
-const { fetchTaxonomyLookupFromWp } = require('../../../services/wp-graphql');
+const { resolveTaxonomyIds } = require('../product-mapper');
 
-function canonicalizeColorsForCompare(colors = []) {
-    return [...(colors || [])]
-        .map((c) => ({
-            id: String(c.id || '').trim(),
-            name: String(c.name || '').trim(),
-            color: String(c.color || '').trim().toLowerCase(),
-            default: toFlagString(c.default),
-            stock: toStockFlag(c.stock, c.kho),
-            kho: toInt(c.kho, 0),
-            price: normalizePriceNumber(c.price),
-            priceRegular: normalizePriceNumber(c.priceRegular),
-            priceSale: normalizePriceNumber(c.priceSale),
-            files: [...(c.files || [])]
-                .sort((a, b) => toInt(a.ordering, 0) - toInt(b.ordering, 0))
-                .map((f, idx) => ({
-                    id: String(f.id || '').trim(),
-                    name: String(f.name || '').trim(),
-                    colorId: String(f.colorId || c.id || '').trim(),
-                    src: String(f.src || '').trim(),
-                    ordering: String(f.ordering ?? idx).trim(),
-                })),
-        }))
-        .sort((a, b) => a.id.localeCompare(b.id));
+function extractIdMap(checkpointFile) {
+    const parsed = readJsonSafe(checkpointFile, null);
+    const map = {};
+    if (!parsed || typeof parsed !== 'object') return map;
+
+    const source =
+        parsed.byLegacyId && typeof parsed.byLegacyId === 'object' ? parsed.byLegacyId : parsed;
+    for (const [legacyId, entry] of Object.entries(source)) {
+        const dbId = Number(entry?.databaseId ?? entry?.wpId ?? entry?.id ?? entry);
+        if (/^\d+$/.test(legacyId) && Number.isInteger(dbId) && dbId > 0) {
+            map[legacyId] = dbId;
+        }
+    }
+    return map;
 }
 
-function canonicalizeSizesForCompare(sizes = []) {
-    return [...(sizes || [])]
-        .map((s) => ({
-            id: String(s.id || '').trim(),
-            name: String(s.name || '').trim(),
-            default: toFlagString(s.default),
-            kho: toInt(s.kho, 0),
-            price: normalizePriceNumber(s.price),
-            priceRegular: normalizePriceNumber(s.priceRegular),
-            priceSale: normalizePriceNumber(s.priceSale),
-            thumbnailSrc: String(s.thumbnailSrc || '').trim(),
-        }))
-        .sort((a, b) => a.id.localeCompare(b.id));
+function loadTaxonomyMaps() {
+    return {
+        categoryMap: extractIdMap(SHARED_FILES.PRODUCT_CATEGORIES_CHECKPOINT),
+        brandMap: extractIdMap(SHARED_FILES.PRODUCT_BRANDS_CHECKPOINT),
+    };
 }
 
-function buildStringDiffPreview(oldStr = '', newStr = '', radius = 60) {
-    const a = String(oldStr || '');
-    const b = String(newStr || '');
-    const maxLen = Math.min(a.length, b.length);
-    let diffIdx = 0;
+function normalizeNullablePrice(val) {
+    if (val === null || val === undefined || val === '') {
+        return null;
+    }
+    const num = normalizePriceNumber(val);
+    return num !== null ? num : null;
+}
 
-    while (diffIdx < maxLen && a[diffIdx] === b[diffIdx]) {
-        diffIdx++;
+function normalizeRawNumber(val) {
+    if (val === null || val === undefined || val === '') {
+        return null;
+    }
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+}
+
+function normalizeHtmlForDiff(html = '') {
+    return decodeHtmlEntities(String(html || ''))
+        .replace(/\r\n/g, '\n')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function buildHtmlDiffDetail(field, wpHtml, legacyHtml) {
+    const normOld = normalizeHtmlForDiff(wpHtml);
+    const normNew = normalizeHtmlForDiff(legacyHtml);
+    if (normOld === normNew) {
+        return null;
     }
 
-    const start = Math.max(0, diffIdx - radius);
+    const maxLen = Math.max(normOld.length, normNew.length);
+    let firstDiffIndex = 0;
+    while (firstDiffIndex < maxLen && normOld[firstDiffIndex] === normNew[firstDiffIndex]) {
+        firstDiffIndex += 1;
+    }
+
+    const start = Math.max(0, firstDiffIndex - 40);
     return {
-        firstDiffIndex: diffIdx,
-        oldSnippet: a.slice(start, diffIdx + radius),
-        newSnippet: b.slice(start, diffIdx + radius),
+        field,
+        firstDiffIndex,
+        oldSnippet: normOld.slice(start, firstDiffIndex + 80),
+        newSnippet: normNew.slice(start, firstDiffIndex + 80),
     };
 }
 
-function extractWpComparableSnapshot(wp) {
-    const meta = wp.fitgearLegacyProductMeta || {};
-    const info = meta.info || {};
-    const desc = meta.description || {};
-
-    const regularPrice =
-        normalizePriceNumber(info.priceRegular) ?? normalizePriceNumber(wp.regularPrice);
-    const rawSale =
-        normalizePriceNumber(info.priceSale) ?? normalizePriceNumber(wp.salePrice);
-    const salePrice =
-        rawSale !== null && regularPrice !== null && rawSale < regularPrice ? rawSale : null;
-
-    return {
-        regularPrice,
-        salePrice,
-        hot: toFlagString(info.hot),
-        status: String(desc.status || '1').trim(),
-        stock: toFlagString(info.stock || wp.stockStatus),
-        published: toFlagString(info.published || wp.catalogVisibility),
-        homeSale: toFlagString(info.homeSale),
-        homeSapve: toFlagString(info.homeSapve),
-        warranty: toInt(desc.warranty, 0),
-        content: normalizeHtmlForCompare(desc.content || '', WP_BASE_URL),
-        contentKt: normalizeHtmlForCompare(desc.contentKt || '', WP_BASE_URL),
-        colors: canonicalizeColorsForCompare(meta.colors || []),
-        sizes: canonicalizeSizesForCompare(meta.sizes || []),
-    };
+function formatDiffVal(val) {
+    if (val === null || val === undefined || val === '') {
+        return 'null';
+    }
+    return String(val);
 }
 
-function buildLegacyComparableSnapshot(norm) {
-    return {
-        regularPrice: norm.regularPrice,
-        salePrice: norm.salePrice,
-        hot: norm.hot,
-        status: norm.status,
-        stock: norm.stockFlag,
-        published: norm.publishedFlag,
-        homeSale: norm.homeSale,
-        homeSapve: norm.homeSapve,
-        warranty: norm.warranty,
-        content: normalizeHtmlForCompare(norm.content || '', WP_BASE_URL),
-        contentKt: normalizeHtmlForCompare(norm.contentKt || '', WP_BASE_URL),
-        colors: canonicalizeColorsForCompare(norm.colors),
-        sizes: canonicalizeSizesForCompare(norm.sizes),
+function compareProductFields(
+    legacyItem,
+    wpItem,
+    { categoryMap = {}, brandMap = {}, force = false, skipMeta = false } = {}
+) {
+    const changes = [];
+    const htmlDiffs = [];
+
+    const pushChange = (field, oldVal, newVal) => {
+        if (oldVal !== newVal) {
+            changes.push({
+                field,
+                oldValue: formatDiffVal(oldVal),
+                newValue: formatDiffVal(newVal),
+            });
+        }
     };
-}
 
-function compareSnapshots(wpSnap, legSnap) {
-    const changedFields = [];
-    const changes = {};
-
-    const scalarFields = [
+    // 1. Các trường chuẩn của WooCommerce Product
+    pushChange(
         'regularPrice',
+        normalizeNullablePrice(wpItem.regularPrice),
+        normalizeNullablePrice(legacyItem.regularPrice)
+    );
+    pushChange(
         'salePrice',
-        'hot',
-        'status',
-        'stock',
-        'published',
-        'homeSale',
-        'homeSapve',
-        'warranty',
-    ];
+        normalizeNullablePrice(wpItem.salePrice),
+        normalizeNullablePrice(legacyItem.salePrice)
+    );
+    pushChange(
+        'stockStatus',
+        toCleanString(wpItem.stockStatus),
+        toCleanString(legacyItem.stockStatus)
+    );
+    pushChange(
+        'catalogVisibility',
+        toCleanString(wpItem.catalogVisibility),
+        toCleanString(legacyItem.catalogVisibility)
+    );
+    pushChange('featured', Boolean(wpItem.featured), Boolean(legacyItem.featured));
 
-    for (const field of scalarFields) {
-        if (wpSnap[field] !== legSnap[field]) {
-            changedFields.push(field);
-            changes[field] = {
-                old: wpSnap[field],
-                new: legSnap[field],
-            };
+    const { categories, brands } = resolveTaxonomyIds(legacyItem, { categoryMap, brandMap });
+    if (categories.length > 0) {
+        const expectedCatId = categories[0];
+        const wpCatIds = Array.isArray(wpItem.categoryDatabaseIds) ? wpItem.categoryDatabaseIds : [];
+        if (!wpCatIds.includes(expectedCatId)) {
+            pushChange('categories', wpCatIds.join(',') || 'null', String(expectedCatId));
+        }
+    }
+    if (brands.length > 0) {
+        const expectedBrandId = brands[0];
+        const wpBrandIds = Array.isArray(wpItem.brandDatabaseIds) ? wpItem.brandDatabaseIds : [];
+        if (!wpBrandIds.includes(expectedBrandId)) {
+            pushChange('brands', wpBrandIds.join(',') || 'null', String(expectedBrandId));
         }
     }
 
-    if (wpSnap.content !== legSnap.content) {
-        changedFields.push('content');
-        changes.content = {
-            oldLength: wpSnap.content.length,
-            newLength: legSnap.content.length,
-            ...buildStringDiffPreview(wpSnap.content, legSnap.content),
+    // 2. Các trường HTML / Tên sản phẩm (chỉ đẩy khi --force, nếu không thì ghi vào skipped)
+    if (toCleanString(wpItem.name) !== toCleanString(legacyItem.name)) {
+        const nameDiff = {
+            field: 'name',
+            firstDiffIndex: 0,
+            oldSnippet: toCleanString(wpItem.name),
+            newSnippet: toCleanString(legacyItem.name),
         };
+        if (force) {
+            pushChange('name', nameDiff.oldSnippet, nameDiff.newSnippet);
+        } else {
+            htmlDiffs.push(nameDiff);
+        }
     }
 
-    if (wpSnap.contentKt !== legSnap.contentKt) {
-        changedFields.push('contentKt');
-        changes.contentKt = {
-            oldLength: wpSnap.contentKt.length,
-            newLength: legSnap.contentKt.length,
-            ...buildStringDiffPreview(wpSnap.contentKt, legSnap.contentKt),
-        };
+    const contentDiff = buildHtmlDiffDetail(
+        'description.content',
+        wpItem.description?.content || wpItem.productDescription || '',
+        legacyItem.description?.content || ''
+    );
+    if (contentDiff) {
+        if (force) {
+            changes.push({
+                field: 'description.content',
+                oldValue: contentDiff.oldSnippet,
+                newValue: contentDiff.newSnippet,
+            });
+        } else {
+            htmlDiffs.push(contentDiff);
+        }
     }
 
-    const wpColorsJson = JSON.stringify(wpSnap.colors);
-    const legColorsJson = JSON.stringify(legSnap.colors);
-    if (wpColorsJson !== legColorsJson) {
-        changedFields.push('colors');
-        changes.colors = {
-            oldCount: wpSnap.colors.length,
-            newCount: legSnap.colors.length,
-        };
+    const contentKtDiff = buildHtmlDiffDetail(
+        'description.contentKt',
+        wpItem.description?.contentKt || '',
+        legacyItem.description?.contentKt || ''
+    );
+    if (contentKtDiff) {
+        if (force) {
+            changes.push({
+                field: 'description.contentKt',
+                oldValue: contentKtDiff.oldSnippet,
+                newValue: contentKtDiff.newSnippet,
+            });
+        } else {
+            htmlDiffs.push(contentKtDiff);
+        }
     }
 
-    const wpSizesJson = JSON.stringify(wpSnap.sizes);
-    const legSizesJson = JSON.stringify(legSnap.sizes);
-    if (wpSizesJson !== legSizesJson) {
-        changedFields.push('sizes');
-        changes.sizes = {
-            oldCount: wpSnap.sizes.length,
-            newCount: legSnap.sizes.length,
-        };
+    // 3. Các trường metadata trong fitgearLegacyProductMeta
+    if (!skipMeta) {
+        const lInfo = legacyItem.info || {};
+        const wInfo = wpItem.info || {};
+
+        pushChange('info.stock', toCleanString(wInfo.stock, '0'), toCleanString(lInfo.stock, '0'));
+        pushChange('info.price', normalizeRawNumber(wInfo.price), normalizeRawNumber(lInfo.price));
+        pushChange(
+            'info.priceRegular',
+            normalizeRawNumber(wInfo.priceRegular),
+            normalizeRawNumber(lInfo.priceRegular)
+        );
+        pushChange(
+            'info.priceSale',
+            normalizeRawNumber(wInfo.priceSale),
+            normalizeRawNumber(lInfo.priceSale)
+        );
+        pushChange(
+            'info.published',
+            toCleanString(wInfo.published, '1'),
+            toCleanString(lInfo.published, '1')
+        );
+        pushChange('info.hot', toCleanString(wInfo.hot, '0'), toCleanString(lInfo.hot, '0'));
+        pushChange(
+            'info.homeSale',
+            toCleanString(wInfo.homeSale, '0'),
+            toCleanString(lInfo.homeSale, '0')
+        );
+        pushChange(
+            'info.homeSapve',
+            toCleanString(wInfo.homeSapve, '0'),
+            toCleanString(lInfo.homeSapve, '0')
+        );
+        pushChange(
+            'info.showSize',
+            toCleanString(wInfo.showSize, '0'),
+            toCleanString(lInfo.showSize, '0')
+        );
+
+        const lDesc = legacyItem.description || {};
+        const wDesc = wpItem.description || {};
+        pushChange('description.title', toCleanString(wDesc.title), toCleanString(lDesc.title));
+        pushChange('description.title2', toCleanString(wDesc.title2), toCleanString(lDesc.title2));
+        pushChange(
+            'description.categoryId',
+            toCleanString(wDesc.categoryId),
+            toCleanString(lDesc.categoryId)
+        );
+        pushChange(
+            'description.brandId',
+            toCleanString(wDesc.brandId),
+            toCleanString(lDesc.brandId)
+        );
+        pushChange('description.warranty', toInt(wDesc.warranty, 0), toInt(lDesc.warranty, 0));
+        pushChange(
+            'description.status',
+            toCleanString(wDesc.status, '1'),
+            toCleanString(lDesc.status, '1')
+        );
+        pushChange('description.gift', toCleanString(wDesc.gift), toCleanString(lDesc.gift));
+        pushChange('description.linkYt', toCleanString(wDesc.linkYt), toCleanString(lDesc.linkYt));
+
+        const lGoogle = legacyItem.google || {};
+        const wGoogle = wpItem.google || {};
+        pushChange('google.title', toCleanString(wGoogle.title), toCleanString(lGoogle.title));
+        pushChange(
+            'google.keywords',
+            toCleanString(wGoogle.keywords),
+            toCleanString(lGoogle.keywords)
+        );
+        pushChange(
+            'google.description',
+            toCleanString(wGoogle.description),
+            toCleanString(lGoogle.description)
+        );
+
+        const lSizes = Array.isArray(legacyItem.sizes) ? legacyItem.sizes : [];
+        const wSizes = Array.isArray(wpItem.sizes) ? wpItem.sizes : [];
+        if (JSON.stringify(wSizes) !== JSON.stringify(lSizes)) {
+            changes.push({
+                field: 'sizes',
+                oldValue: `${wSizes.length} size`,
+                newValue: `${lSizes.length} size`,
+            });
+        }
+
+        const lColors = Array.isArray(legacyItem.colors) ? legacyItem.colors : [];
+        const wColors = Array.isArray(wpItem.colors) ? wpItem.colors : [];
+        if (JSON.stringify(wColors) !== JSON.stringify(lColors)) {
+            changes.push({
+                field: 'colors',
+                oldValue: `${wColors.length} màu`,
+                newValue: `${lColors.length} màu`,
+            });
+        }
     }
 
-    return { changedFields, changes };
+    return { changes, htmlDiffs };
 }
 
-async function runStep4DiffProducts({
-                                        logger,
-                                        onlyId = '',
-                                        limit = 0,
-                                    } = {}) {
-    const startedAt = Date.now();
-    logger.step(
-        4,
-        `Đối chiếu dữ liệu 2 bên (regularPrice, salePrice, hot, status, stock, published, homeSale, homeSapve, warranty, meta.content, meta.contentKt, colors, sizes) -> products-diff.json`
-    );
+function stepDiff(legacyItems = [], wpItems = [], options = {}) {
+    const startedAt = performance.now();
 
-    if (!fs.existsSync(PRODUCT_FILES.LEGACY_PRODUCTS_ENRICHED)) {
-        throw new Error(
-            `Không tìm thấy ${PRODUCT_FILES.LEGACY_PRODUCTS_ENRICHED}. Hãy chạy Bước 2 (--step=variations) trước.`
+    let opts = options;
+    let rawLegacyList = legacyItems;
+    let rawWpList = wpItems;
+
+    if (legacyItems && !Array.isArray(legacyItems) && typeof legacyItems === 'object') {
+        opts = legacyItems;
+        const enrichedData = readJsonSafe(PRODUCT_FILES.LEGACY_PRODUCTS_ENRICHED, null);
+        const wpData = readJsonSafe(PRODUCT_FILES.WP_PRODUCTS, null);
+        rawLegacyList = Array.isArray(enrichedData?.items) ? enrichedData.items : [];
+        rawWpList = Array.isArray(wpData?.items) ? wpData.items : [];
+    }
+
+    const {
+        outputFile = PRODUCT_FILES.PRODUCTS_DIFF,
+        onlyId = '',
+        id = '',
+        force = false,
+        skipMeta = false,
+        log = opts.logger || null,
+    } = opts;
+
+    log?.step?.(4, 'Đối chiếu dữ liệu sản phẩm Legacy <-> WordPress (Diff)');
+
+    const legacyList = Array.isArray(rawLegacyList) ? rawLegacyList : [];
+    const wpList = Array.isArray(rawWpList) ? rawWpList : [];
+
+    const targetId = toCleanString(onlyId || id);
+    const filteredLegacy = targetId
+        ? legacyList.filter((item) => toCleanString(item?.legacyId ?? item?.info?.id) === targetId)
+        : legacyList;
+
+    if (targetId) {
+        log?.info?.(
+            `Lọc theo --id=${targetId}: tìm thấy ${filteredLegacy.length}/${legacyList.length} sản phẩm.`
         );
-    }
-    if (!fs.existsSync(PRODUCT_FILES.WP_PRODUCTS)) {
-        throw new Error(`Không tìm thấy ${PRODUCT_FILES.WP_PRODUCTS}. Hãy chạy Bước 3 (--step=wp) trước.`);
-    }
-
-    let legacyProducts = readJsonSafe(PRODUCT_FILES.LEGACY_PRODUCTS_ENRICHED, []);
-    const wpProducts = readJsonSafe(PRODUCT_FILES.WP_PRODUCTS, []);
-
-    if (onlyId) {
-        legacyProducts = legacyProducts.filter((p) => String(p.id ?? p._old_id ?? '').trim() === onlyId);
-    } else if (limit > 0) {
-        legacyProducts = legacyProducts.slice(0, limit);
-    }
-
-    const catCp = readJsonSafe(SHARED_FILES.PRODUCT_CATEGORIES_CHECKPOINT, { synced: {} });
-    const brandCp = readJsonSafe(SHARED_FILES.PRODUCT_BRANDS_CHECKPOINT, { synced: {} });
-
-    const categoryLookup = {};
-    for (const [k, v] of Object.entries(catCp.synced || {})) {
-        if (v?.wpId) categoryLookup[String(k).trim()] = Number(v.wpId);
-    }
-    const brandLookup = {};
-    for (const [k, v] of Object.entries(brandCp.synced || {})) {
-        if (v?.wpId) brandLookup[String(k).trim()] = Number(v.wpId);
-    }
-
-    for (const wp of wpProducts) {
-        const legCatId = String(wp?.fitgearLegacyProductMeta?.info?.categoryId || '').trim();
-        const wpCatNode = wp?.productCategories?.nodes?.[0];
-        if (legCatId && wpCatNode?.databaseId && !categoryLookup[legCatId]) {
-            categoryLookup[legCatId] = Number(wpCatNode.databaseId);
-        }
-
-        const legBrandId = String(wp?.fitgearLegacyProductMeta?.description?.brandId || '').trim();
-        const wpBrandNode = wp?.productBrands?.nodes?.[0];
-        if (legBrandId && wpBrandNode?.databaseId && !brandLookup[legBrandId]) {
-            brandLookup[legBrandId] = Number(wpBrandNode.databaseId);
-        }
-    }
-
-    const hasMissingTax = legacyProducts.some((raw) => {
-        const cId = String(raw._category_id || '').trim();
-        const bId = String(raw._brand_id || '').trim();
-        return (cId && cId !== '0' && !categoryLookup[cId]) || (bId && bId !== '0' && !brandLookup[bId]);
-    });
-
-    if (hasMissingTax) {
-        logger.info('Phát hiện danh mục/thương hiệu chưa có trong checkpoint local, đang tải bổ sung từ WPGraphQL...');
-        const remoteTax = await fetchTaxonomyLookupFromWp(logger);
-        Object.assign(categoryLookup, remoteTax.categoryMap);
-        Object.assign(brandLookup, remoteTax.brandMap);
     }
 
     const wpByLegacyId = new Map();
-    const duplicateWpLegacyIds = {};
-
-    for (const wp of wpProducts) {
-        const legId = String(wp?.fitgearLegacyProductMeta?.info?.id || '').trim();
-        if (!legId) continue;
-
-        if (wpByLegacyId.has(legId)) {
-            const existing = wpByLegacyId.get(legId);
-            if (!duplicateWpLegacyIds[legId]) {
-                duplicateWpLegacyIds[legId] = [existing.databaseId];
-            }
-            duplicateWpLegacyIds[legId].push(wp.databaseId);
-
-            if (Number(wp.databaseId) < Number(existing.databaseId)) {
-                wpByLegacyId.set(legId, wp);
-            }
-        } else {
-            wpByLegacyId.set(legId, wp);
+    for (const wpItem of wpList) {
+        const lid = toCleanString(wpItem?.info?.id);
+        if (lid) {
+            wpByLegacyId.set(lid, wpItem);
         }
     }
 
-    const dupKeys = Object.keys(duplicateWpLegacyIds);
-    if (dupKeys.length > 0) {
-        logger.warn(
-            `Phát hiện ${dupKeys.length} legacyId đang bị trùng trên WordPress (hệ thống tự chọn bản databaseId gốc để đối chiếu): ${JSON.stringify(duplicateWpLegacyIds)}`
-        );
-    }
+    const loadedMaps = loadTaxonomyMaps();
+    const categoryMap =
+        opts.categoryMap && Object.keys(opts.categoryMap).length > 0
+            ? opts.categoryMap
+            : loadedMaps.categoryMap;
+    const brandMap =
+        opts.brandMap && Object.keys(opts.brandMap).length > 0
+            ? opts.brandMap
+            : loadedMaps.brandMap;
 
-    const createList = [];
-    const updateList = [];
-    const skipList = [];
-    const errorList = [];
+    const toCreate = [];
+    const toUpdate = [];
+    const skipped = [];
+    const unchanged = [];
 
-    for (const raw of legacyProducts) {
-        const legacyId = String(raw.id ?? raw._old_id ?? '').trim();
-        const wpCategoryId = categoryLookup[String(raw._category_id || '').trim()] || null;
-        const wpBrandId = brandLookup[String(raw._brand_id || '').trim()] || null;
+    for (const legacyItem of filteredLegacy) {
+        const legacyId = toCleanString(legacyItem?.legacyId ?? legacyItem?.info?.id);
+        if (!legacyId) continue;
+
         const existingWp = wpByLegacyId.get(legacyId) || null;
-
-        let normalized;
-        try {
-            normalized = normalizeLegacyProduct(raw, {
-                wpCategoryId,
-                wpBrandId,
-                existingWpProduct: existingWp,
-            });
-        } catch (err) {
-            errorList.push({ legacyId, error: err.message });
-            logger.error(`Lỗi chuẩn hóa dữ liệu LegacyID=${legacyId}: ${err.message}`);
-            continue;
-        }
-
         if (!existingWp) {
-            createList.push({
+            toCreate.push({
                 action: 'create',
                 legacyId,
-                name: normalized.name,
-                normalized,
-            });
-            logger.info(`[NEW ] LegacyID=${legacyId} -> Tạo mới (${normalized.name})`);
-            continue;
-        }
-
-        const wpSnap = extractWpComparableSnapshot(existingWp);
-        const legSnap = buildLegacyComparableSnapshot(normalized);
-        const { changedFields, changes } = compareSnapshots(wpSnap, legSnap);
-
-        if (changedFields.length === 0) {
-            skipList.push({
-                legacyId,
-                wpId: existingWp.databaseId,
-                globalId: existingWp.id,
-                name: normalized.name,
+                name: legacyItem.name,
+                slug: legacyItem.slug || '',
+                data: legacyItem,
+                item: legacyItem,
             });
             continue;
         }
 
-        const contentChanged = changedFields.includes('content');
-        const contentKtChanged = changedFields.includes('contentKt');
-        const imagesChanged = changedFields.includes('colors');
-
-        updateList.push({
-            action: 'update',
-            legacyId,
-            wpId: existingWp.databaseId,
-            globalId: existingWp.id,
-            name: normalized.name,
-            changedFields,
-            changes,
-            contentChanged,
-            contentKtChanged,
-            imagesChanged,
-            existingWpDescription: existingWp.fitgearLegacyProductMeta?.description?.content || '',
-            existingWpGoogle: existingWp.fitgearLegacyProductMeta?.google || null,
-            normalized,
+        const { changes, htmlDiffs } = compareProductFields(legacyItem, existingWp, {
+            categoryMap,
+            brandMap,
+            force,
+            skipMeta,
         });
 
-        logger.info(
-            `[DIFF] LegacyID=${legacyId} -> WP #${existingWp.databaseId} (${normalized.name}) | Thay đổi [${changedFields.length} trường]: ${changedFields.join(', ')}`
-        );
+        if (changes.length > 0) {
+            toUpdate.push({
+                action: 'update',
+                legacyId,
+                name: legacyItem.name,
+                slug: legacyItem.slug || existingWp.slug || '',
+                databaseId: existingWp.databaseId,
+                wpId: existingWp.wpId,
+                changes,
+                htmlDiffs,
+                data: legacyItem,
+                item: legacyItem,
+                existingWp,
+            });
+        } else if (htmlDiffs.length > 0) {
+            skipped.push({
+                action: 'skip',
+                legacyId,
+                name: legacyItem.name,
+                slug: existingWp.slug || legacyItem.slug || '',
+                databaseId: existingWp.databaseId,
+                wpId: existingWp.wpId,
+                hasHtmlDiffOnly: true,
+                htmlDiffs,
+                data: legacyItem,
+                item: legacyItem,
+                existingWp,
+            });
+        } else {
+            unchanged.push({
+                legacyId,
+                name: legacyItem.name,
+                databaseId: existingWp.databaseId,
+            });
+        }
     }
 
     const diffReport = {
-        summary: {
-            generatedAt: new Date().toISOString(),
-            comparedFields: [
-                '_regular_price (regularPrice)',
-                '_sale_price (salePrice)',
-                '_hot (hot)',
-                '_status (status)',
-                '_stock (stock)',
-                '_published (published)',
-                '_home_sale (homeSale)',
-                '_home_sapve (homeSapve)',
-                '_warranty (warranty)',
-                '_content (fitgearLegacyProductMeta.description.content)',
-                '_content_kt (fitgearLegacyProductMeta.description.contentKt)',
-                'colors',
-                'sizes',
-            ],
-            ignoredFields: ['Product.description'],
-            totalLegacyEvaluated: legacyProducts.length,
-            totalWpProducts: wpProducts.length,
-            createCount: createList.length,
-            updateCount: updateList.length,
-            skipCount: skipList.length,
-            errorCount: errorList.length,
-            duplicateWpLegacyIds,
+        generatedAt: new Date().toISOString(),
+        options: {
+            id: targetId || null,
+            force: Boolean(force),
+            skipMeta: Boolean(skipMeta),
         },
-        create: createList,
-        update: updateList,
-        skip: skipList,
-        errors: errorList,
+        summary: {
+            totalLegacy: filteredLegacy.length,
+            totalWp: wpList.length,
+            toCreateCount: toCreate.length,
+            toUpdateCount: toUpdate.length,
+            skippedCount: skipped.length,
+            unchangedCount: unchanged.length,
+        },
+        toCreate,
+        toUpdate,
+        skipped,
+        unchanged,
     };
 
-    writeJsonAtomic(PRODUCT_FILES.PRODUCTS_DIFF, diffReport);
+    if (outputFile) {
+        writeJsonAtomic(outputFile, diffReport);
+        log?.dim?.(`Đã lưu báo cáo diff tại: ${outputFile}`);
+    }
 
-    logger.success(
-        `Bước 4 hoàn tất: Tạo mới=${createList.length} | Cập nhật=${updateList.length} | Bỏ qua=${skipList.length} | Lỗi=${errorList.length} -> ${PRODUCT_FILES.PRODUCTS_DIFF} (${formatDuration(Date.now() - startedAt)})`
+    if (toUpdate.length > 0) {
+        log?.info?.(`Chi tiết ${toUpdate.length} sản phẩm cần cập nhật:`);
+        for (const entry of toUpdate) {
+            const summaryStr = entry.changes
+                .map((c) => `${c.field}: "${c.oldValue}" -> "${c.newValue}"`)
+                .join(' | ');
+            log?.dim?.(
+                `  ~ #${entry.legacyId} ${entry.name} (WP #${entry.databaseId}): ${summaryStr}`
+            );
+        }
+    }
+
+    if (skipped.length > 0) {
+        log?.warn?.(
+            `Bỏ qua ${skipped.length} sản phẩm chỉ thay đổi HTML/tên (dùng --force để ghi đè).`
+        );
+    }
+
+    const elapsed = formatDuration(performance.now() - startedAt);
+    log?.success?.(
+        `Hoàn tất Bước 4: Tạo mới=${toCreate.length} | Cập nhật=${toUpdate.length} | Không đổi=${unchanged.length} [${elapsed}]`
     );
 
     return diffReport;
 }
 
 module.exports = {
-    runStep4DiffProducts,
+    stepDiff,
+    stepDiffProducts: stepDiff,
+    compareProductFields,
+    buildHtmlDiffDetail,
+    loadTaxonomyMaps,
 };

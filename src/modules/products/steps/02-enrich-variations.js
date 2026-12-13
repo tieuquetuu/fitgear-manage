@@ -1,160 +1,184 @@
-const fs = require('fs');
-const {
-    PRODUCT_FILES,
-    VARIATION_CONCURRENCY,
-    VARIATION_DELAY_MS,
-} = require('../../../config/env');
-const { fetchProductVariantsAndImages } = require('../product-client');
-const { readJsonSafe, writeJsonAtomic, formatDuration } = require('../../../core/transform');
+const { VARIATION_CONCURRENCY, VARIATION_DELAY_MS } = require('../../../config/env');
+const { readJsonSafe, writeJsonAtomic, toCleanString, formatDuration } = require('../../../core/transform');
 const { sleep } = require('../../../core/retry');
+const {
+    fetchLegacyProductSizes,
+    fetchLegacyProductColors,
+    fetchLegacyProductFiles,
+} = require('../product-client');
+const { attachVariationsToProduct } = require('../product-mapper');
 
-async function runStep2EnrichVariations({
-    logger,
-    concurrency = VARIATION_CONCURRENCY,
-    delayMs = VARIATION_DELAY_MS,
-    onlyId = '',
-    limit = 0,
-    resetVariations = false,
-} = {}) {
-    const startedAt = Date.now();
-    logger.step(
-        2,
-        `Lấy biến thể getColor, getSize & getProductFile cho từng sản phẩm -> legacy-products-enriched.json`
-    );
+function loadVariationCache(checkpointFile, resetVariations = false) {
+    if (resetVariations || !checkpointFile) return {};
+    const parsed = readJsonSafe(checkpointFile, null);
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed.byLegacyId && typeof parsed.byLegacyId === 'object' ? { ...parsed.byLegacyId } : {};
+}
 
-    if (!fs.existsSync(PRODUCT_FILES.LEGACY_PRODUCTS)) {
-        throw new Error(`Không tìm thấy ${PRODUCT_FILES.LEGACY_PRODUCTS}. Hãy chạy Bước 1 (--step=fetch) trước.`);
+async function stepEnrichVariations(
+    legacyItems = [],
+    {
+        outputFile,
+        variationsCheckpointFile = null,
+        concurrency = VARIATION_CONCURRENCY,
+        resetVariations = false,
+        onlyId = '',
+        limit = 0,
+        log,
+    } = {}
+) {
+    const startedAt = performance.now();
+    const maxWorkers = Math.max(1, Number(concurrency) || VARIATION_CONCURRENCY || 5);
+    const delayMs = Math.max(0, Number(VARIATION_DELAY_MS ?? 120));
+
+    log?.step?.(2, `Tải biến thể Sizes, Colors & Files cho sản phẩm (concurrency=${maxWorkers})`);
+
+    const targetId = toCleanString(onlyId);
+    let targetItems = targetId
+        ? legacyItems.filter((item) => toCleanString(item.legacyId) === targetId)
+        : [...legacyItems];
+
+    if (!targetId && Number(limit) > 0) {
+        targetItems = targetItems.slice(0, Number(limit));
     }
 
-    let baseProducts = readJsonSafe(PRODUCT_FILES.LEGACY_PRODUCTS, []);
-    if (!Array.isArray(baseProducts)) {
-        throw new Error(`Dữ liệu ${PRODUCT_FILES.LEGACY_PRODUCTS} không hợp lệ (không phải mảng JSON).`);
-    }
-
-    if (onlyId) {
-        baseProducts = baseProducts.filter((p) => String(p.id ?? p._old_id ?? '').trim() === onlyId);
-    } else if (limit > 0) {
-        baseProducts = baseProducts.slice(0, limit);
-    }
-
-    const cpState =
-        resetVariations && !onlyId
-            ? { updatedAt: null, items: {} }
-            : readJsonSafe(PRODUCT_FILES.VARIATIONS_CHECKPOINT, { updatedAt: null, items: {} });
-    if (!cpState.items || typeof cpState.items !== 'object') {
-        cpState.items = {};
-    }
-    if (resetVariations && onlyId && cpState.items[onlyId]) {
-        delete cpState.items[onlyId];
-    }
-
-    const total = baseProducts.length;
-    let completed = 0;
-    let cachedCount = 0;
+    const cacheById = loadVariationCache(variationsCheckpointFile, resetVariations);
+    let cachedHits = 0;
     let fetchedCount = 0;
-    let errorCount = 0;
+    let failedCount = 0;
 
-    logger.info(
-        `Tổng sản phẩm cần xử lý: ${total} | Luồng song song: ${concurrency} | Đã có trong checkpoint: ${Object.keys(cpState.items).length}`
-    );
-
-    const results = new Array(total);
+    const enrichedItems = new Array(targetItems.length);
     let cursor = 0;
 
     async function worker() {
         while (true) {
-            const idx = cursor++;
-            if (idx >= total) break;
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= targetItems.length) break;
 
-            const raw = baseProducts[idx];
-            const legacyId = String(raw.id ?? raw._old_id ?? '').trim();
-            const title = String(raw._title || raw._title_2 || '').trim();
+            const product = targetItems[idx];
+            const lid = toCleanString(product.legacyId);
 
-            if (!resetVariations && legacyId && cpState.items[legacyId]) {
-                const cached = cpState.items[legacyId];
-                results[idx] = {
-                    ...raw,
-                    sizes: cached.sizes || [],
-                    colors: cached.colors || [],
+            if (cacheById[lid] && Array.isArray(cacheById[lid].sizes) && Array.isArray(cacheById[lid].colors)) {
+                enrichedItems[idx] = {
+                    ...product,
+                    sizes: cacheById[lid].sizes,
+                    colors: cacheById[lid].colors,
+                    standaloneFiles: cacheById[lid].standaloneFiles || [],
                 };
-                cachedCount++;
-                completed++;
-                if (completed % 250 === 0 || completed === total) {
-                    logger.progress(
-                        `Tiến độ biến thể: ${completed}/${total} (mới tải: ${fetchedCount}, từ cache: ${cachedCount}, lỗi: ${errorCount})`
-                    );
-                }
+                cachedHits += 1;
                 continue;
             }
 
             try {
-                const variants = await fetchProductVariantsAndImages(legacyId, logger);
-                results[idx] = {
-                    ...raw,
-                    sizes: variants.sizes,
-                    colors: variants.colors,
-                };
+                const [sizeRows, colorRows] = await Promise.all([
+                    fetchLegacyProductSizes(lid, { logger: log }),
+                    fetchLegacyProductColors(lid, { logger: log }),
+                ]);
 
-                if (legacyId) {
-                    cpState.items[legacyId] = {
-                        sizes: variants.sizes,
-                        colors: variants.colors,
-                        fetchedAt: new Date().toISOString(),
-                    };
-                }
+                const fileRowsByColorId = {};
+                const colorIds = [
+                    ...new Set(
+                        (Array.isArray(colorRows) ? colorRows : [])
+                            .map((c) => toCleanString(c?.id ?? c?._id))
+                            .filter((cid) => cid && cid !== '0')
+                    ),
+                ];
 
-                fetchedCount++;
-                completed++;
-
-                const totalColorImages = variants.colors.reduce(
-                    (acc, c) => acc + (Array.isArray(c.images) ? c.images.length : 0),
-                    0
-                );
-
-                if (total <= 30 || completed % 25 === 0 || completed === total) {
-                    logger.progress(
-                        `[${completed}/${total}] ID=${legacyId} (${title}) -> ${variants.colors.length} màu (${totalColorImages} ảnh), ${variants.sizes.length} size`
+                if (colorIds.length > 0) {
+                    const colorFileResults = await Promise.all(
+                        colorIds.map(async (cid) => {
+                            const rows = await fetchLegacyProductFiles(cid, { logger: log });
+                            return [cid, rows];
+                        })
                     );
+                    for (const [cid, rows] of colorFileResults) {
+                        fileRowsByColorId[cid] = rows;
+                    }
                 }
+
+                const enriched = attachVariationsToProduct(product, {
+                    sizeRows,
+                    colorRows,
+                    fileRowsByColorId,
+                });
+
+                enrichedItems[idx] = enriched;
+                cacheById[lid] = {
+                    sizes: enriched.sizes,
+                    colors: enriched.colors,
+                    standaloneFiles: enriched.standaloneFiles,
+                    updatedAt: new Date().toISOString(),
+                };
+                fetchedCount += 1;
 
                 if (fetchedCount % 25 === 0) {
-                    cpState.updatedAt = new Date().toISOString();
-                    writeJsonAtomic(PRODUCT_FILES.VARIATIONS_CHECKPOINT, cpState);
+                    log?.progress?.(
+                        `Đã tải biến thể ${fetchedCount + cachedHits}/${targetItems.length} sản phẩm (mới=${fetchedCount}, cache=${cachedHits})`
+                    );
+                    if (variationsCheckpointFile) {
+                        writeJsonAtomic(variationsCheckpointFile, {
+                            updatedAt: new Date().toISOString(),
+                            byLegacyId: cacheById,
+                        });
+                    }
+                }
+
+                if (delayMs > 0) {
+                    await sleep(delayMs);
                 }
             } catch (err) {
-                errorCount++;
-                completed++;
-                logger.error(`Lỗi tải biến thể sản phẩm ID=${legacyId} (${title}): ${err.message}`);
-                results[idx] = {
-                    ...raw,
-                    sizes: [],
-                    colors: [],
-                    _variationError: err.message,
-                };
-            }
-
-            if (delayMs > 0) {
-                await sleep(delayMs);
+                failedCount += 1;
+                log?.error?.(`Lỗi tải biến thể sản phẩm #${lid} "${product.name}": ${err.message}`, err);
+                enrichedItems[idx] = product;
             }
         }
     }
 
-    const workers = Array.from({ length: Math.min(concurrency, Math.max(1, total)) }, () =>
+    const workers = Array.from({ length: Math.min(maxWorkers, Math.max(1, targetItems.length)) }, () =>
         worker()
     );
     await Promise.all(workers);
 
-    cpState.updatedAt = new Date().toISOString();
-    writeJsonAtomic(PRODUCT_FILES.VARIATIONS_CHECKPOINT, cpState);
-    writeJsonAtomic(PRODUCT_FILES.LEGACY_PRODUCTS_ENRICHED, results);
+    if (variationsCheckpointFile) {
+        writeJsonAtomic(variationsCheckpointFile, {
+            updatedAt: new Date().toISOString(),
+            byLegacyId: cacheById,
+        });
+    }
 
-    logger.success(
-        `Bước 2 hoàn tất: Đã lưu ${results.length} sản phẩm kèm biến thể vào ${PRODUCT_FILES.LEGACY_PRODUCTS_ENRICHED} (mới tải: ${fetchedCount}, cache: ${cachedCount}, lỗi: ${errorCount}) - ${formatDuration(Date.now() - startedAt)}`
+    const withSizes = enrichedItems.filter((p) => (p.sizes?.length || 0) > 0).length;
+    const withColors = enrichedItems.filter((p) => (p.colors?.length || 0) > 0).length;
+    const withColorFiles = enrichedItems.filter((p) =>
+        (p.colors || []).some((c) => (c.files?.length || 0) > 0)
+    ).length;
+
+    const payload = {
+        enrichedAt: new Date().toISOString(),
+        total: enrichedItems.length,
+        fetchedCount,
+        cachedHits,
+        failedCount,
+        withSizes,
+        withColors,
+        withColorFiles,
+        items: enrichedItems,
+    };
+
+    if (outputFile) {
+        writeJsonAtomic(outputFile, payload);
+        log?.dim?.(`Đã lưu dữ liệu sản phẩm kèm biến thể tại: ${outputFile}`);
+    }
+
+    const elapsed = formatDuration(performance.now() - startedAt);
+    log?.success?.(
+        `Hoàn tất Bước 2: ${enrichedItems.length} sản phẩm (mới tải=${fetchedCount}, từ cache=${cachedHits}, lỗi=${failedCount} | ${withSizes} có size, ${withColors} có màu, ${withColorFiles} có ảnh màu) [${elapsed}]`
     );
 
-    return results;
+    return payload;
 }
 
 module.exports = {
-    runStep2EnrichVariations,
+    stepEnrichVariations,
+    enrichProductVariations: stepEnrichVariations,
 };

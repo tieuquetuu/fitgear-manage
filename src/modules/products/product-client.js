@@ -1,78 +1,363 @@
-const { LEGACY_ENDPOINTS } = require('../../config/env');
-const { postLegacyForm } = require('../../services/legacy-http');
+const { LEGACY_ENDPOINTS, LEGACY_PAGE_ROWS } = require('../../config/env');
+const {
+    ensureLegacySession,
+    postLegacyForm,
+    fetchLegacyPaginatedRows,
+} = require('../../services/legacy-http');
+const { graphqlRequest } = require('../../services/wp-graphql');
 
-async function fetchLegacyProductPage(page, rows = 1000, logger = null) {
-    const parsed = await postLegacyForm(
-        LEGACY_ENDPOINTS.GET_PRODUCT,
-        { page: String(page), rows: String(rows) },
-        { logger, label: `getProduct(page=${page}, rows=${rows})` }
-    );
-    if (!Array.isArray(parsed?.rows)) {
-        throw new Error(`Response getProduct thiếu mảng rows`);
+const PRODUCT_NODE_FRAGMENT = `
+  fragment ProductNodeFields on Product {
+    id
+    databaseId
+    name
+    slug
+    description
+    featured
+    catalogVisibility
+    ... on ProductWithPricing {
+      price(format: RAW)
+      regularPrice(format: RAW)
+      salePrice(format: RAW)
     }
-    return {
-        rows: parsed.rows,
-        total: Number(parsed.total || 0),
-    };
+    ... on InventoriedProduct {
+      stockStatus
+      manageStock
+      stockQuantity
+    }
+    ... on ProductWithAttributes {
+      attributes(first: 50) {
+        nodes {
+          name
+          options
+          visible
+        }
+      }
+    }
+    image {
+      databaseId
+      sourceUrl
+    }
+    galleryImages(first: 50) {
+      nodes {
+        databaseId
+        sourceUrl
+      }
+    }
+    productCategories(first: 50) {
+      nodes {
+        databaseId
+        slug
+      }
+    }
+    productBrands(first: 50) {
+      nodes {
+        databaseId
+        slug
+      }
+    }
+    fitgearLegacyProductMeta {
+      info {
+        id
+        userId
+        stock
+        price
+        priceRegular
+        priceSale
+        url
+        thumbnailSrc
+        published
+        hot
+        homeSale
+        homeSapve
+        showSize
+      }
+      description {
+        title
+        title2
+        categoryId
+        brandId
+        warranty
+        status
+        gift
+        linkYt
+        content
+        contentKt
+      }
+      google {
+        title
+        keywords
+        description
+      }
+      sizes {
+        name
+        id
+        productId
+        default
+        kho
+        price
+        priceRegular
+        priceSale
+        thumbnailSrc
+        tukiCode
+      }
+      colors {
+        name
+        id
+        productId
+        color
+        default
+        stock
+        kho
+        tukiCode
+        price
+        priceRegular
+        priceSale
+        files {
+          id
+          name
+          colorId
+          src
+          ordering
+        }
+      }
+    }
+  }
+`;
+
+const GET_PRODUCTS_PAGE_QUERY = `
+  ${PRODUCT_NODE_FRAGMENT}
+  query GetProductsPage($first: Int!, $after: String) {
+    products(first: $first, after: $after) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        ...ProductNodeFields
+      }
+    }
+  }
+`;
+
+const GET_PRODUCT_BY_LEGACY_ID_QUERY = `
+  ${PRODUCT_NODE_FRAGMENT}
+  query GetProductByLegacyId($legacyId: ID!) {
+    product(id: $legacyId, idType: LEGACY_PRODUCT_ID) {
+      ...ProductNodeFields
+    }
+  }
+`;
+
+const GET_PRODUCTS_BY_LEGACY_IDS_QUERY = `
+  ${PRODUCT_NODE_FRAGMENT}
+  query GetProductsByLegacyIds($first: Int!, $legacyIds: [String]!) {
+    products(
+      first: $first
+      where: { fitgearLegacyProductMeta: { id: $legacyIds } }
+    ) {
+      nodes {
+        ...ProductNodeFields
+      }
+    }
+  }
+`;
+
+const CREATE_PRODUCT_MUTATION = `
+  mutation CreateProduct($input: CreateProductInput!) {
+    createProduct(input: $input) {
+      product {
+        id
+        databaseId
+        name
+        slug
+        productCategories(first: 20) {
+          nodes {
+            databaseId
+            name
+          }
+        }
+        productBrands(first: 20) {
+          nodes {
+            databaseId
+            name
+          }
+        }
+        fitgearLegacyProductMeta {
+          info {
+            id
+          }
+        }
+      }
+    }
+  }
+`;
+
+const UPDATE_PRODUCT_MUTATION = `
+  mutation UpdateProduct($input: UpdateProductInput!) {
+    updateProduct(input: $input) {
+      product {
+        id
+        databaseId
+        name
+        slug
+        productCategories(first: 20) {
+          nodes {
+            databaseId
+            name
+          }
+        }
+        productBrands(first: 20) {
+          nodes {
+            databaseId
+            name
+          }
+        }
+        fitgearLegacyProductMeta {
+          info {
+            id
+          }
+        }
+      }
+    }
+  }
+`;
+
+function extractRowsArray(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (Array.isArray(payload?.rows)) return payload.rows;
+    if (Array.isArray(payload?.data)) return payload.data;
+    return [];
 }
 
-async function getSize(productId, logger = null) {
-    const id = String(productId || '').trim();
-    if (!id) return [];
-    const parsed = await postLegacyForm(
+async function fetchLegacyProductsRaw({ onlyId = '', limit = 0, logger = null } = {}) {
+    const endpoint = LEGACY_ENDPOINTS.GET_PRODUCT;
+    if (!endpoint) {
+        throw new Error('Thiếu cấu hình LEGACY_GET_PRODUCT_ENDPOINT trong .env');
+    }
+
+    await ensureLegacySession({ logger });
+    return fetchLegacyPaginatedRows(endpoint, {
+        rowsPerPage: LEGACY_PAGE_ROWS,
+        onlyId,
+        limit,
+        logger,
+        labelPrefix: 'FetchLegacyProducts',
+    });
+}
+
+async function fetchLegacyProductSizes(legacyProductId, { logger = null } = {}) {
+    const payload = await postLegacyForm(
         LEGACY_ENDPOINTS.GET_SIZE,
-        { id },
-        { logger, label: `getSize(id=${id})` }
+        { id: String(legacyProductId) },
+        { logger, label: `GetSize(product=#${legacyProductId})` }
     );
-    return Array.isArray(parsed?.rows) ? parsed.rows : [];
+    return extractRowsArray(payload);
 }
 
-async function getColor(productId, logger = null) {
-    const id = String(productId || '').trim();
-    if (!id) return [];
-    const parsed = await postLegacyForm(
+async function fetchLegacyProductColors(legacyProductId, { logger = null } = {}) {
+    const payload = await postLegacyForm(
         LEGACY_ENDPOINTS.GET_COLOR,
-        { id },
-        { logger, label: `getColor(id=${id})` }
+        { id: String(legacyProductId) },
+        { logger, label: `GetColor(product=#${legacyProductId})` }
     );
-    return Array.isArray(parsed?.rows) ? parsed.rows : [];
+    return extractRowsArray(payload);
 }
 
-async function getProductFile(colorId, logger = null) {
-    const id = String(colorId || '').trim();
-    if (!id) return [];
-    const parsed = await postLegacyForm(
+async function fetchLegacyProductFiles(legacyColorId, { logger = null } = {}) {
+    const cleanColorId = String(legacyColorId || '').trim();
+    if (!cleanColorId || cleanColorId === '0') return [];
+
+    const payload = await postLegacyForm(
         LEGACY_ENDPOINTS.GET_PRODUCT_FILE,
-        { id },
-        { logger, label: `getProductFile(colorId=${id})` }
+        { id: cleanColorId },
+        { logger, label: `GetProductFile(color=#${cleanColorId})` }
     );
-    return Array.isArray(parsed?.rows) ? parsed.rows : [];
+    return extractRowsArray(payload);
 }
 
-async function fetchProductVariantsAndImages(productId, logger = null) {
-    const [sizes, rawColors] = await Promise.all([
-        getSize(productId, logger),
-        getColor(productId, logger),
-    ]);
-
-    const colors = await Promise.all(
-        rawColors.map(async (color) => {
-            const colorId = String(color?.id ?? '').trim();
-            const images = colorId ? await getProductFile(colorId, logger) : [];
-            return {
-                ...color,
-                images,
-            };
-        })
+async function fetchWpProductsPage({ first = 100, after = null, logger = null } = {}) {
+    const data = await graphqlRequest(
+        GET_PRODUCTS_PAGE_QUERY,
+        { first, after },
+        { logger, label: `FetchWpProductsPage(first=${first})` }
     );
 
-    return { sizes, colors };
+    return (
+        data?.products || {
+            nodes: [],
+            pageInfo: { hasNextPage: false, endCursor: null },
+        }
+    );
+}
+
+async function fetchWpProductByLegacyId(legacyId, { logger = null } = {}) {
+    const cleanId = String(legacyId || '').trim();
+    if (!cleanId) return null;
+
+    try {
+        const data = await graphqlRequest(
+            GET_PRODUCT_BY_LEGACY_ID_QUERY,
+            { legacyId: cleanId },
+            { logger, label: `FetchWpProductByLegacyId(#${cleanId})`, timeoutMs: 45000 }
+        );
+        return data?.product || null;
+    } catch (err) {
+        if (/no product was found|not found|không tìm thấy/i.test(err.message)) {
+            return null;
+        }
+        throw err;
+    }
+}
+
+async function fetchWpProductsByLegacyIds(legacyIds = [], { batchSize = 50, logger = null } = {}) {
+    const uniqueIds = [...new Set(legacyIds.map((id) => String(id || '').trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return [];
+
+    const allNodes = [];
+    for (let i = 0; i < uniqueIds.length; i += batchSize) {
+        const batch = uniqueIds.slice(i, i + batchSize);
+        const first = Math.max(batch.length * 2, 100);
+        const data = await graphqlRequest(
+            GET_PRODUCTS_BY_LEGACY_IDS_QUERY,
+            { first, legacyIds: batch },
+            { logger, label: `FetchWpProductsByLegacyIds(batch=${batch.length})`, timeoutMs: 60000 }
+        );
+        const nodes = Array.isArray(data?.products?.nodes) ? data.products.nodes : [];
+        allNodes.push(...nodes);
+    }
+
+    return allNodes;
+}
+
+async function createWpProduct(input, { logger = null } = {}) {
+    const legacyId = input?.fitgearLegacyProductMeta?.info?.id || '';
+    const label = `CreateProduct(#${legacyId}: ${input?.name || ''})`;
+    const data = await graphqlRequest(CREATE_PRODUCT_MUTATION, { input }, { logger, label });
+    return data?.createProduct?.product || null;
+}
+
+async function updateWpProduct(input, { logger = null } = {}) {
+    const legacyId = input?.fitgearLegacyProductMeta?.info?.id || '';
+    const targetId = input?.id || '';
+    const label = `UpdateProduct(#${legacyId} -> WP #${targetId}: ${input?.name || ''})`;
+    const data = await graphqlRequest(UPDATE_PRODUCT_MUTATION, { input }, { logger, label });
+    return data?.updateProduct?.product || null;
 }
 
 module.exports = {
-    fetchLegacyProductPage,
-    getSize,
-    getColor,
-    getProductFile,
-    fetchProductVariantsAndImages,
+    GET_PRODUCTS_PAGE_QUERY,
+    GET_PRODUCT_BY_LEGACY_ID_QUERY,
+    GET_PRODUCTS_BY_LEGACY_IDS_QUERY,
+    CREATE_PRODUCT_MUTATION,
+    UPDATE_PRODUCT_MUTATION,
+    fetchLegacyProductsRaw,
+    fetchLegacyProductSizes,
+    fetchLegacyProductColors,
+    fetchLegacyProductFiles,
+    fetchWpProductsPage,
+    fetchWpProductByLegacyId,
+    fetchWpProductsByLegacyIds,
+    createWpProduct,
+    updateWpProduct,
 };

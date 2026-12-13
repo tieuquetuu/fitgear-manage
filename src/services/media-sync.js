@@ -34,6 +34,16 @@ function isLegacyImageUrl(url) {
     return /\.(jpe?g|png|gif|webp|svg|bmp)(\?.*)?$/i.test(normalized);
 }
 
+function isLegacySiteHref(rawHref) {
+    const trimmed = String(rawHref || '').trim();
+    if (!trimmed) return false;
+    if (/^(#|mailto:|tel:|javascript:)/i.test(trimmed)) return false;
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
+
+    const normalized = normalizeLegacyUrl(trimmed);
+    return normalized.startsWith(LEGACY_BASE_URL);
+}
+
 async function downloadAndUploadToWpMedia(imageUrl, mediaCache, logger = null) {
     const fullUrl = normalizeLegacyUrl(imageUrl);
     if (!fullUrl) return imageUrl;
@@ -96,12 +106,29 @@ async function downloadAndUploadToWpMedia(imageUrl, mediaCache, logger = null) {
     return newSourceUrl;
 }
 
-async function rewriteDescriptionHtml(html = '', { dryRun = false, logger = null } = {}) {
+async function rewriteDescriptionHtml(
+    html = '',
+    { dryRun = false, stripLegacyAnchors = false, logger = null } = {}
+) {
     const cleaned = cleanLegacyEditorHtml(html);
     if (!cleaned) return '';
 
     let processedHtml = decodeHtmlEntities(cleaned);
     const mediaCache = readJsonSafe(SHARED_FILES.MEDIA_CHECKPOINT, {});
+
+    if (stripLegacyAnchors) {
+        processedHtml = processedHtml.replace(
+            /<a\b([^>]*?)>([\s\S]*?)<\/a>/gi,
+            (fullTag, attrs, innerHtml) => {
+                const hrefMatch = attrs.match(/\bhref\s*=\s*(["'])(.*?)\1/i);
+                const hrefVal = hrefMatch ? hrefMatch[2] : '';
+                if (isLegacySiteHref(hrefVal)) {
+                    return innerHtml;
+                }
+                return fullTag;
+            }
+        );
+    }
 
     const attrRegex = /\b(src|href)\s*=\s*(["'])(.*?)\2/gi;
     const matches = [...processedHtml.matchAll(attrRegex)];
@@ -139,6 +166,7 @@ async function rewriteDescriptionHtml(html = '', { dryRun = false, logger = null
 
         const normalized = normalizeLegacyUrl(rawUrl);
         if (
+            !stripLegacyAnchors &&
             attr.toLowerCase() === 'href' &&
             normalized.startsWith(LEGACY_BASE_URL) &&
             !isLegacyImageUrl(normalized)

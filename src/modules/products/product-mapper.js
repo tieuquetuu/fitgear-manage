@@ -1,4 +1,6 @@
+const { LEGACY_BASE_URL } = require('../../config/env');
 const {
+    toCleanString,
     toInt,
     normalizePriceNumber,
     toFlagString,
@@ -8,359 +10,825 @@ const {
     decodeHtmlEntities,
     cleanLegacyEditorHtml,
 } = require('../../core/transform');
+const { rewriteDescriptionHtml } = require('../../services/media-sync');
 
-function cleanTableCellText(cellHtml = '') {
-    const withoutBreaks = String(cellHtml)
-        .replace(/<br\s*\/?>/gi, ' ')
-        .replace(/<\/(p|div|li)>/gi, ' ');
-    const stripped = withoutBreaks.replace(/<[^>]+>/g, '');
-    const decoded = decodeHtmlEntities(stripped);
-    return decoded.replace(/\s+/g, ' ').trim();
+function normalizeBinaryFlag(value, fallback = '0') {
+    const raw = Array.isArray(value) ? value[0] : value;
+    const str = toCleanString(raw).toLowerCase();
+    if (str === 'hiện' || str === 'có' || str === 'còn hàng' || str === 'mặc định') {
+        return '1';
+    }
+    if (str === 'ẩn' || str === 'không' || str === 'hết hàng') {
+        return '0';
+    }
+    return toFlagString(str, fallback);
 }
 
-function parseContentKtTableToAttributes(html = '') {
-    if (!html || typeof html !== 'string' || !/<table\b/i.test(html)) {
-        return [];
+function normalizeStatusCode(value) {
+    const str = toCleanString(value, '1');
+    if (str === '1' || str === '2' || str === '3') {
+        return str;
+    }
+    return '1';
+}
+
+function normalizeHexColor(value) {
+    const raw = toCleanString(value);
+    if (!raw) return '';
+    const prefixed = raw.startsWith('#') ? raw : `#${raw}`;
+    if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(prefixed)) {
+        return prefixed.toLowerCase();
+    }
+    return '';
+}
+
+function resolveAbsoluteMediaUrl(rawUrl) {
+    const trimmed = toCleanString(rawUrl);
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (trimmed.startsWith('//')) return `https:${trimmed}`;
+    return `${LEGACY_BASE_URL}/${trimmed.replace(/^\/+/, '')}`;
+}
+
+function isIgnoredProductImage(url) {
+    const clean = toCleanString(url);
+    if (!clean) return true;
+    const withoutQuery = clean.split('?')[0].split('#')[0];
+    const filename = withoutQuery.split('/').pop()?.toLowerCase() || '';
+    return filename === 'logo.png';
+}
+
+function parseLegacyRawFloat(value) {
+    if (value === null || value === undefined || value === '') {
+        return null;
+    }
+    const cleaned = String(value).replace(/,/g, '').trim();
+    if (!cleaned) {
+        return null;
+    }
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? num : null;
+}
+
+function parseWpPriceNumber(value) {
+    if (value === null || value === undefined || value === '') {
+        return null;
+    }
+    if (typeof value === 'number') {
+        return Number.isFinite(value) && value > 0 ? value : null;
     }
 
-    const attributes = [];
-    const attrIndexByName = new Map();
-    const tableMatches = html.match(/<table\b[\s\S]*?<\/table>/gi) || [];
+    const decoded = decodeHtmlEntities(String(value))
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/[^\d.,-]/g, '')
+        .trim();
 
-    for (const tableHtml of tableMatches) {
-        const rowMatches = tableHtml.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
+    if (!decoded) {
+        return null;
+    }
 
-        for (const rowHtml of rowMatches) {
-            const cellMatches = [...rowHtml.matchAll(/<(th|td)\b[^>]*>([\s\S]*?)<\/\1>/gi)];
-            if (cellMatches.length < 2) continue;
+    let normalized = decoded;
+    if (/^-?\d{1,3}(\.\d{3})+$/.test(normalized)) {
+        normalized = normalized.replace(/\./g, '');
+    } else if (normalized.includes(',')) {
+        normalized = normalized.replace(/,/g, '');
+    }
 
-            const rawName = cleanTableCellText(cellMatches[0][2]);
-            const name = rawName.replace(/[:：\s]+$/, '').trim();
-            const optionValue = cleanTableCellText(cellMatches[1][2]);
+    const num = Number(normalized);
+    return Number.isFinite(num) && num > 0 ? num : null;
+}
 
-            if (!name || !optionValue) continue;
+function resolveSalePrice(regularPrice, rawSalePrice) {
+    const reg = normalizePriceNumber(regularPrice);
+    const sale = normalizePriceNumber(rawSalePrice);
+    if (reg !== null && sale !== null && sale > 0 && sale < reg) {
+        return sale;
+    }
+    return null;
+}
 
-            if (attrIndexByName.has(name)) {
-                const existing = attributes[attrIndexByName.get(name)];
-                if (!existing.options.includes(optionValue)) {
-                    existing.options.push(optionValue);
-                }
+function mapLegacyProduct(raw) {
+    if (!raw || typeof raw !== 'object') {
+        return null;
+    }
+
+    const legacyId = toCleanString(raw.id ?? raw._id);
+    const title = decodeHtmlEntities(toCleanString(raw._title ?? raw.title ?? raw._name));
+
+    if (!legacyId || !title) {
+        return null;
+    }
+
+    const rawPriceRegular = parseLegacyRawFloat(
+        raw._regular_price ?? raw.regular_price ?? raw._price_regular ?? raw.price_regular
+    );
+    const rawPriceSale = parseLegacyRawFloat(
+        raw._sale_price ?? raw.sale_price ?? raw._price_sale ?? raw.price_sale
+    );
+    const rawPrice = parseLegacyRawFloat(raw._price ?? raw.price);
+
+    const wpRegularPrice = normalizePriceNumber(rawPriceRegular) ?? normalizePriceNumber(rawPrice);
+    const wpSalePrice = resolveSalePrice(wpRegularPrice, rawPriceSale);
+
+    const stock = toStockFlag(raw._stock ?? raw.stock, raw._kho ?? raw.kho ?? 0);
+    const published = normalizeBinaryFlag(raw._published ?? raw.published, '1');
+    const hot = normalizeBinaryFlag(raw._hot ?? raw.hot, '0');
+    const homeSale = normalizeBinaryFlag(raw._home_sale ?? raw.home_sale, '0');
+    const homeSapve = normalizeBinaryFlag(raw._home_sapve ?? raw.home_sapve, '0');
+    const showSize = normalizeBinaryFlag(raw._show_size ?? raw.show_size, '0');
+
+    const categoryId = toCleanString(raw._category_id ?? raw.category_id);
+    const brandId = toCleanString(raw._brand_id ?? raw.brand_id);
+    const warranty = Math.max(0, toInt(raw._warranty ?? raw.warranty, 0));
+    const status = normalizeStatusCode(raw._status ?? raw.status);
+
+    const thumbnailSrc = resolveAbsoluteMediaUrl(
+        raw._thumbnail_src ?? raw._thumnail_src ?? raw.thumbnail_src ?? raw.thumnail_src
+    );
+
+    const content = cleanLegacyEditorHtml(String(raw._content ?? raw.content ?? ''));
+    const contentKt = cleanLegacyEditorHtml(String(raw._content_kt ?? raw.content_kt ?? ''));
+
+    return {
+        legacyId,
+        name: title,
+        slug: toCleanString(raw._key ?? raw.key ?? raw.slug),
+        regularPrice: wpRegularPrice,
+        salePrice: wpSalePrice,
+        stockStatus: toStockStatusEnum(stock, raw._kho ?? 0),
+        catalogVisibility: toCatalogVisibilityEnum(published),
+        featured: hot === '1',
+        categoryLegacyId: categoryId,
+        brandLegacyId: brandId,
+        info: {
+            id: legacyId,
+            userId: toCleanString(raw._user_id ?? raw.user_id),
+            stock,
+            price: rawPrice,
+            priceRegular: rawPriceRegular,
+            priceSale: rawPriceSale,
+            url: toCleanString(raw._url ?? raw.url),
+            thumbnailSrc,
+            published,
+            hot,
+            homeSale,
+            homeSapve,
+            showSize,
+        },
+        description: {
+            title,
+            title2: toCleanString(raw._title_2 ?? raw._title2 ?? raw.title_2),
+            categoryId,
+            brandId,
+            warranty,
+            status,
+            gift: toCleanString(raw._gift ?? raw.gift),
+            linkYt: toCleanString(raw._link_yt ?? raw.link_yt),
+            content,
+            contentKt,
+        },
+        google: {
+            title: toCleanString(raw._google_title ?? raw.google_title),
+            keywords: toCleanString(raw._google_keywords ?? raw.google_keywords),
+            description: toCleanString(raw._google_description ?? raw.google_description),
+        },
+        sizes: [],
+        colors: [],
+        standaloneFiles: [],
+    };
+}
+
+function mapLegacySizeRow(raw, productLegacyId) {
+    const rawThumb =
+        raw?._thumbnail_src ??
+        raw?._thumnail_src ??
+        raw?.thumbnail_src ??
+        raw?.thumnail_src ??
+        raw?.thumbnailSrc;
+
+    return {
+        name: toCleanString(raw?._name ?? raw?.name),
+        id: toCleanString(raw?.id ?? raw?._id),
+        productId: toCleanString(raw?._product_id ?? raw?.product_id ?? productLegacyId),
+        default: normalizeBinaryFlag(raw?._default ?? raw?.default, '0'),
+        kho: Math.max(0, toInt(raw?._kho ?? raw?.kho, 0)),
+        price: parseLegacyRawFloat(raw?._price ?? raw?.price),
+        priceRegular: parseLegacyRawFloat(
+            raw?._price_regular ?? raw?.price_regular ?? raw?._regular_price ?? raw?.regular_price
+        ),
+        priceSale: parseLegacyRawFloat(
+            raw?._price_sale ?? raw?.price_sale ?? raw?._sale_price ?? raw?.sale_price
+        ),
+        thumbnailSrc: resolveAbsoluteMediaUrl(rawThumb),
+        tukiCode: toCleanString(raw?._tuki_code ?? raw?.tuki_code ?? raw?.tukiCode),
+    };
+}
+
+function mapLegacyColorFileRow(raw, fallbackColorId = '') {
+    const rawSrc =
+        raw?._src ??
+        raw?.src ??
+        raw?._image ??
+        raw?.image ??
+        raw?._file ??
+        raw?.file ??
+        raw?.url;
+
+    return {
+        id: toCleanString(raw?.id ?? raw?._id),
+        name: toCleanString(raw?._name ?? raw?.name),
+        colorId: toCleanString(raw?._color_id ?? raw?.color_id ?? raw?.colorId ?? fallbackColorId),
+        src: resolveAbsoluteMediaUrl(rawSrc),
+        ordering: toCleanString(raw?._ordering ?? raw?.ordering, '0') || '0',
+    };
+}
+
+function mapLegacyColorRow(raw, productLegacyId, filesForColor = []) {
+    const colorId = toCleanString(raw?.id ?? raw?._id);
+    const kho = Math.max(0, toInt(raw?._kho ?? raw?.kho, 0));
+
+    const sortedFiles = [...filesForColor].sort(
+        (a, b) => toInt(a.ordering, 0) - toInt(b.ordering, 0)
+    );
+
+    return {
+        name: toCleanString(raw?._name ?? raw?.name),
+        id: colorId,
+        productId: toCleanString(raw?._product_id ?? raw?.product_id ?? productLegacyId),
+        color: normalizeHexColor(raw?._color ?? raw?.color),
+        default: normalizeBinaryFlag(raw?._default ?? raw?.default, '0'),
+        stock: toStockFlag(raw?._stock ?? raw?.stock, kho),
+        kho,
+        tukiCode: toCleanString(raw?._tuki_code ?? raw?.tuki_code ?? raw?.tukiCode),
+        price: parseLegacyRawFloat(raw?._price ?? raw?.price),
+        priceRegular: parseLegacyRawFloat(
+            raw?._price_regular ?? raw?.price_regular ?? raw?._regular_price ?? raw?.regular_price
+        ),
+        priceSale: parseLegacyRawFloat(
+            raw?._price_sale ?? raw?.price_sale ?? raw?._sale_price ?? raw?.sale_price
+        ),
+        files: sortedFiles,
+    };
+}
+
+function attachVariationsToProduct(
+    product,
+    { sizeRows = [], colorRows = [], fileRows = [], fileRowsByColorId = {} } = {}
+) {
+    const sizes = (Array.isArray(sizeRows) ? sizeRows : [])
+        .map((row) => mapLegacySizeRow(row, product.legacyId))
+        .filter((s) => Boolean(s.name || s.id));
+
+    const filesByColorId = new Map();
+    const standaloneFiles = [];
+
+    if (fileRowsByColorId && typeof fileRowsByColorId === 'object') {
+        for (const [cid, rows] of Object.entries(fileRowsByColorId)) {
+            const cleanCid = toCleanString(cid);
+            const mapped = (Array.isArray(rows) ? rows : [])
+                .map((row) => mapLegacyColorFileRow(row, cleanCid))
+                .filter((f) => Boolean(f.src));
+
+            if (cleanCid && cleanCid !== '0') {
+                filesByColorId.set(cleanCid, mapped);
             } else {
-                attrIndexByName.set(name, attributes.length);
-                attributes.push({
-                    name,
-                    options: [optionValue],
-                    visible: true,
-                });
+                standaloneFiles.push(...mapped);
             }
         }
     }
 
-    return attributes;
-}
+    if (Array.isArray(fileRows) && fileRows.length > 0) {
+        const mappedFlat = fileRows
+            .map((row) => mapLegacyColorFileRow(row))
+            .filter((f) => Boolean(f.src));
 
-function mapSizes(rawSizes = [], productId = '', existingSizes = []) {
-    if (!Array.isArray(rawSizes)) return [];
-    const existingById = new Map();
-    for (const s of existingSizes || []) {
-        const sid = String(s?.id || '').trim();
-        if (sid) existingById.set(sid, s);
+        for (const file of mappedFlat) {
+            if (file.colorId && file.colorId !== '0') {
+                if (!filesByColorId.has(file.colorId)) {
+                    filesByColorId.set(file.colorId, []);
+                }
+                filesByColorId.get(file.colorId).push(file);
+            } else {
+                standaloneFiles.push(file);
+            }
+        }
     }
 
-    return rawSizes.map((s) => {
-        const id = String(s.id ?? '').trim();
-        const prev = existingById.get(id);
-        const mapped = {
-            name: String(s._name ?? s.name ?? '').trim(),
-            id,
-            productId: String(s._product_id ?? s.product_id ?? productId ?? '').trim(),
-            default: toFlagString(s._default ?? s.default),
-            kho: toInt(s._kho ?? s.kho ?? s._qty, 0),
-            price: normalizePriceNumber(s._price ?? s.price),
-            priceRegular: normalizePriceNumber(s._price_regular ?? s.price_regular),
-            priceSale: normalizePriceNumber(s._price_sale ?? s.price_sale),
-            thumbnailSrc: String(s._thumbnail_src ?? s.thumbnail_src ?? '').trim(),
-        };
-        const existingTuki = String(s.tukiCode ?? prev?.tukiCode ?? '').trim();
-        if (existingTuki) {
-            mapped.tukiCode = existingTuki;
+    const matchedColorIds = new Set();
+    const colors = (Array.isArray(colorRows) ? colorRows : [])
+        .map((row) => {
+            const cid = toCleanString(row?.id ?? row?._id);
+            if (cid) matchedColorIds.add(cid);
+            return mapLegacyColorRow(row, product.legacyId, filesByColorId.get(cid) || []);
+        })
+        .filter((c) => Boolean(c.name || c.id));
+
+    for (const [cid, orphanFiles] of filesByColorId.entries()) {
+        if (!matchedColorIds.has(cid)) {
+            standaloneFiles.push(...orphanFiles);
         }
-        return mapped;
-    });
-}
-
-function mapColorFiles(rawImages = [], colorId = '') {
-    if (!Array.isArray(rawImages)) return [];
-    return [...rawImages]
-        .sort((a, b) => toInt(a._ordering ?? a.ordering, 0) - toInt(b._ordering ?? b.ordering, 0))
-        .map((f, idx) => ({
-            id: String(f.id ?? '').trim(),
-            name: String(f._name ?? f.name ?? '').trim(),
-            colorId: String(f._color_id ?? f.color_id ?? colorId ?? '').trim(),
-            src: String(f._src ?? f.src ?? '').trim(),
-            ordering: String(f._ordering ?? f.ordering ?? idx).trim(),
-        }));
-}
-
-function mapColors(rawColors = [], productId = '', existingColors = []) {
-    if (!Array.isArray(rawColors)) return [];
-    const existingById = new Map();
-    for (const c of existingColors || []) {
-        const cid = String(c?.id || '').trim();
-        if (cid) existingById.set(cid, c);
     }
 
-    return rawColors.map((c) => {
-        const colorId = String(c.id ?? '').trim();
-        const prev = existingById.get(colorId);
-        const khoVal = toInt(c._kho ?? c.kho ?? c._qty, 0);
-        const rawFiles = Array.isArray(c.images) ? c.images : Array.isArray(c.files) ? c.files : [];
+    let wpRegularPrice = product.regularPrice;
+    let wpSalePrice = product.salePrice;
 
-        const mapped = {
-            name: String(c._name ?? c.name ?? '').trim(),
-            id: colorId,
-            productId: String(c._product_id ?? c.product_id ?? productId ?? '').trim(),
-            color: String(c._color ?? c.color ?? '').trim(),
-            default: toFlagString(c._default ?? c.default),
-            stock: toStockFlag(c._stock ?? c.stock, khoVal),
-            kho: khoVal,
-            price: normalizePriceNumber(c._price ?? c.price),
-            priceRegular: normalizePriceNumber(c._price_regular ?? c.price_regular),
-            priceSale: normalizePriceNumber(c._price_sale ?? c.price_sale),
-            files: mapColorFiles(rawFiles, colorId),
-        };
-        const existingTuki = String(c.tukiCode ?? prev?.tukiCode ?? '').trim();
-        if (existingTuki) {
-            mapped.tukiCode = existingTuki;
+    if (wpRegularPrice === null) {
+        const defaultSize = sizes.find((s) => s.default === '1') || sizes[0] || null;
+        const defaultColor = colors.find((c) => c.default === '1') || colors[0] || null;
+        const fallbackSource =
+            normalizePriceNumber(defaultSize?.priceRegular) || normalizePriceNumber(defaultSize?.price)
+                ? defaultSize
+                : defaultColor;
+
+        if (fallbackSource) {
+            wpRegularPrice =
+                normalizePriceNumber(fallbackSource.priceRegular) ??
+                normalizePriceNumber(fallbackSource.price);
+            wpSalePrice = resolveSalePrice(wpRegularPrice, fallbackSource.priceSale);
         }
-        return mapped;
-    });
+    }
+
+    return {
+        ...product,
+        regularPrice: wpRegularPrice,
+        salePrice: wpSalePrice,
+        sizes,
+        colors,
+        standaloneFiles,
+    };
 }
 
-function extractProductImagesFromColors(mappedColors = [], fallbackThumbnail = '') {
+function mapWpProduct(node) {
+    const meta = node?.fitgearLegacyProductMeta || {};
+    const info = meta.info || {};
+    const desc = meta.description || {};
+    const google = meta.google || {};
+
+    const regularPrice = parseWpPriceNumber(node?.regularPrice);
+    const rawSale = parseWpPriceNumber(node?.salePrice);
+    const salePrice = resolveSalePrice(regularPrice, rawSale);
+
+    const sizes = Array.isArray(meta.sizes)
+        ? meta.sizes.map((s) => ({
+            name: toCleanString(s?.name),
+            id: toCleanString(s?.id),
+            productId: toCleanString(s?.productId),
+            default: normalizeBinaryFlag(s?.default, '0'),
+            kho: Math.max(0, toInt(s?.kho, 0)),
+            price: parseLegacyRawFloat(s?.price),
+            priceRegular: parseLegacyRawFloat(s?.priceRegular),
+            priceSale: parseLegacyRawFloat(s?.priceSale),
+            thumbnailSrc: toCleanString(s?.thumbnailSrc),
+            tukiCode: toCleanString(s?.tukiCode),
+        }))
+        : [];
+
+    const colors = Array.isArray(meta.colors)
+        ? meta.colors.map((c) => ({
+            name: toCleanString(c?.name),
+            id: toCleanString(c?.id),
+            productId: toCleanString(c?.productId),
+            color: normalizeHexColor(c?.color),
+            default: normalizeBinaryFlag(c?.default, '0'),
+            stock: normalizeBinaryFlag(c?.stock, '0'),
+            kho: Math.max(0, toInt(c?.kho, 0)),
+            tukiCode: toCleanString(c?.tukiCode),
+            price: parseLegacyRawFloat(c?.price),
+            priceRegular: parseLegacyRawFloat(c?.priceRegular),
+            priceSale: parseLegacyRawFloat(c?.priceSale),
+            files: Array.isArray(c?.files)
+                ? c.files.map((f) => ({
+                    id: toCleanString(f?.id),
+                    name: toCleanString(f?.name),
+                    colorId: toCleanString(f?.colorId),
+                    src: toCleanString(f?.src),
+                    ordering: toCleanString(f?.ordering, '0') || '0',
+                }))
+                : [],
+        }))
+        : [];
+
+    const categoryDatabaseIds = (node?.productCategories?.nodes || [])
+        .map((c) => Number(c?.databaseId))
+        .filter((id) => Number.isInteger(id) && id > 0);
+
+    const brandDatabaseIds = (node?.productBrands?.nodes || [])
+        .map((b) => Number(b?.databaseId))
+        .filter((id) => Number.isInteger(id) && id > 0);
+
+    return {
+        wpId: toCleanString(node?.id),
+        databaseId: Number(node?.databaseId) || 0,
+        name: toCleanString(node?.name),
+        slug: toCleanString(node?.slug),
+        productDescription: String(node?.description || ''),
+        regularPrice,
+        salePrice,
+        stockStatus: toCleanString(node?.stockStatus),
+        catalogVisibility: toCleanString(node?.catalogVisibility),
+        featured: Boolean(node?.featured),
+        thumbnailId: Number(node?.image?.databaseId) || 0,
+        thumbnailUrl: toCleanString(node?.image?.sourceUrl),
+        galleryCount: Array.isArray(node?.galleryImages?.nodes) ? node.galleryImages.nodes.length : 0,
+        categoryDatabaseIds,
+        brandDatabaseIds,
+        info: {
+            id: toCleanString(info.id),
+            userId: toCleanString(info.userId),
+            stock: normalizeBinaryFlag(info.stock, '0'),
+            price: parseLegacyRawFloat(info.price),
+            priceRegular: parseLegacyRawFloat(info.priceRegular),
+            priceSale: parseLegacyRawFloat(info.priceSale),
+            url: toCleanString(info.url),
+            thumbnailSrc: toCleanString(info.thumbnailSrc),
+            published: normalizeBinaryFlag(info.published, '1'),
+            hot: normalizeBinaryFlag(info.hot, '0'),
+            homeSale: normalizeBinaryFlag(info.homeSale, '0'),
+            homeSapve: normalizeBinaryFlag(info.homeSapve, '0'),
+            showSize: normalizeBinaryFlag(info.showSize, '0'),
+        },
+        description: {
+            title: toCleanString(desc.title),
+            title2: toCleanString(desc.title2),
+            categoryId: toCleanString(desc.categoryId),
+            brandId: toCleanString(desc.brandId),
+            warranty: Math.max(0, toInt(desc.warranty, 0)),
+            status: normalizeStatusCode(desc.status),
+            gift: toCleanString(desc.gift),
+            linkYt: toCleanString(desc.linkYt),
+            content: String(desc.content || ''),
+            contentKt: String(desc.contentKt || ''),
+        },
+        google: {
+            title: toCleanString(google.title),
+            keywords: toCleanString(google.keywords),
+            description: toCleanString(google.description),
+        },
+        sizes,
+        colors,
+    };
+}
+
+function extractProductImageInputs(item) {
+    const candidateUrls = [];
+
+    if (Array.isArray(item?.colors)) {
+        for (const color of item.colors) {
+            if (Array.isArray(color?.files)) {
+                for (const file of color.files) {
+                    if (file?.src) candidateUrls.push(file.src);
+                }
+            }
+        }
+    }
+
+    if (candidateUrls.length === 0 && Array.isArray(item?.standaloneFiles)) {
+        for (const file of item.standaloneFiles) {
+            if (file?.src) candidateUrls.push(file.src);
+        }
+    }
+
+    if (candidateUrls.length === 0 && Array.isArray(item?.sizes)) {
+        for (const size of item.sizes) {
+            if (size?.thumbnailSrc) candidateUrls.push(size.thumbnailSrc);
+        }
+    }
+
+    if (candidateUrls.length === 0 && item?.info?.thumbnailSrc) {
+        candidateUrls.push(item.info.thumbnailSrc);
+    }
+
     const seen = new Set();
     const images = [];
 
-    const prioritizedColors = [...mappedColors].sort((a, b) => {
-        const aDef = a.default === '1' ? 0 : 1;
-        const bDef = b.default === '1' ? 0 : 1;
-        return aDef - bDef;
-    });
-
-    for (const color of prioritizedColors) {
-        for (const file of color.files || []) {
-            const src = String(file.src || '').trim();
-            if (src && !seen.has(src)) {
-                seen.add(src);
-                images.push({ src });
-            }
+    for (const rawUrl of candidateUrls) {
+        const fullUrl = resolveAbsoluteMediaUrl(rawUrl);
+        if (!fullUrl || isIgnoredProductImage(fullUrl) || seen.has(fullUrl)) {
+            continue;
         }
-    }
-
-    if (images.length === 0 && fallbackThumbnail) {
-        images.push({ src: fallbackThumbnail });
+        seen.add(fullUrl);
+        images.push({ src: fullUrl });
     }
 
     return images;
 }
 
-function normalizeLegacyProduct(
-    raw,
-    {
-        wpCategoryId = null,
-        wpBrandId = null,
-        existingWpProduct = null,
-    } = {}
-) {
-    const legacyId = String(raw.id || raw._old_id || '').trim();
-    const name = String(raw._title || raw._title_2 || '').trim();
-    if (!name) {
-        throw new Error(`Sản phẩm ID=${legacyId || 'unknown'} thiếu _title`);
+function stripHtmlTags(html = '') {
+    return decodeHtmlEntities(
+        String(html || '')
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<\/p>/gi, '\n')
+            .replace(/<[^>]+>/g, ' ')
+    )
+        .replace(/\u00a0/g, ' ')
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\n{2,}/g, '\n')
+        .trim();
+}
+
+function parseTableAttributesFromHtml(contentKt = '') {
+    const html = String(contentKt || '');
+    if (!/<table\b/i.test(html)) {
+        return [];
     }
 
-    const regularPrice = normalizePriceNumber(raw._price_regular ?? raw._regular_price ?? raw._price);
-    const rawSalePrice = normalizePriceNumber(raw._price_sale ?? raw._sale_price);
-    const salePrice =
-        rawSalePrice !== null && regularPrice !== null && rawSalePrice < regularPrice
-            ? rawSalePrice
-            : null;
-    const price = normalizePriceNumber(raw._price) ?? salePrice ?? regularPrice;
+    const tableMatch = html.match(/<table\b[^>]*>([\s\S]*?)<\/table>/i);
+    if (!tableMatch) {
+        return [];
+    }
 
-    const existingMeta = existingWpProduct?.fitgearLegacyProductMeta || {};
-    const mappedSizes = mapSizes(raw.sizes || [], legacyId, existingMeta.sizes || []);
-    const mappedColors = mapColors(raw.colors || [], legacyId, existingMeta.colors || []);
-    const thumbnailSrc = String(raw._thumbnail_src || '').trim();
-    const images = extractProductImagesFromColors(mappedColors, thumbnailSrc);
+    const tableInner = tableMatch[1];
+    const rowMatches = [...tableInner.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
+    const attrMap = new Map();
 
-    const stockQty = Math.max(0, toInt(raw._qty, toInt(raw._stock, 0)));
-    const stockFlag = toStockFlag(raw._stock, stockQty);
-    const publishedFlag = toFlagString(raw._published);
-    const legacyBrandId = String(raw._brand_id || '').trim();
-    const legacyStatus = ['1', '2', '3'].includes(String(raw._status || '').trim())
-        ? String(raw._status).trim()
-        : '1';
+    for (const rowMatch of rowMatches) {
+        const rowHtml = rowMatch[1];
+        const cellMatches = [...rowHtml.matchAll(/<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/gi)];
+        if (cellMatches.length < 2) {
+            continue;
+        }
 
-    const contentHtml = cleanLegacyEditorHtml(String(raw._content || ''));
-    const contentKtHtml = cleanLegacyEditorHtml(String(raw._content_kt ?? raw._content_tk ?? ''));
-    const attributes = parseContentKtTableToAttributes(contentKtHtml);
+        const rawName = stripHtmlTags(cellMatches[0][1])
+            .replace(/[:：]+$/, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        const rawVal = stripHtmlTags(cellMatches[1][1]);
+
+        if (!rawName || !rawVal) {
+            continue;
+        }
+
+        const options = rawVal
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+
+        if (options.length === 0) {
+            continue;
+        }
+
+        const normKey = rawName.toLowerCase();
+        if (!attrMap.has(normKey)) {
+            attrMap.set(normKey, {
+                name: rawName,
+                options: [...new Set(options)],
+                visible: true,
+            });
+        } else {
+            const existing = attrMap.get(normKey);
+            existing.options = [...new Set([...existing.options, ...options])];
+        }
+    }
+
+    return Array.from(attrMap.values());
+}
+
+function buildLegacyProductMetaPayload(item) {
+    const info = item?.info || {};
+    const desc = item?.description || {};
+    const google = item?.google || {};
 
     return {
-        legacyId,
-        name,
-        regularPrice,
-        salePrice,
-        price,
-        stockFlag,
-        stockStatus: toStockStatusEnum(raw._stock, stockQty),
-        publishedFlag,
-        catalogVisibility: toCatalogVisibilityEnum(raw._published),
-        categoryId: String(raw._category_id || '').trim(),
-        wpCategoryId: wpCategoryId ? Number(wpCategoryId) : null,
-        brandId: legacyBrandId,
-        wpBrandId: wpBrandId ? Number(wpBrandId) : null,
-        thumbnailSrc,
-        images,
-        sizes: mappedSizes,
-        colors: mappedColors,
-        title2: String(raw._title_2 || '').trim(),
-        warranty: toInt(raw._warranty, 0),
-        status: legacyStatus,
-        gift: String(raw._gift || raw._gift_text || '').trim(),
-        linkYt: String(raw._link_yt || '').trim(),
-        content: contentHtml,
-        contentKt: contentKtHtml,
-        attributes,
-        hot: toFlagString(raw._hot),
-        homeSale: toFlagString(raw._home_sale),
-        homeSapve: toFlagString(raw._home_sapve),
-        userId: String(raw._user_id || '').trim(),
-        url: String(raw._url || '').trim(),
+        info: {
+            id: toCleanString(info.id),
+            userId: toCleanString(info.userId),
+            stock: normalizeBinaryFlag(info.stock, '0'),
+            price: info.price ?? null,
+            priceRegular: info.priceRegular ?? null,
+            priceSale: info.priceSale ?? null,
+            url: toCleanString(info.url),
+            thumbnailSrc: toCleanString(info.thumbnailSrc),
+            published: normalizeBinaryFlag(info.published, '1'),
+            hot: normalizeBinaryFlag(info.hot, '0'),
+            homeSale: normalizeBinaryFlag(info.homeSale, '0'),
+            homeSapve: normalizeBinaryFlag(info.homeSapve, '0'),
+            showSize: normalizeBinaryFlag(info.showSize, '0'),
+        },
+        description: {
+            title: toCleanString(desc.title),
+            title2: toCleanString(desc.title2),
+            categoryId: toCleanString(desc.categoryId),
+            brandId: toCleanString(desc.brandId),
+            warranty: Math.max(0, toInt(desc.warranty, 0)),
+            status: normalizeStatusCode(desc.status),
+            gift: toCleanString(desc.gift),
+            linkYt: toCleanString(desc.linkYt),
+            content: String(desc.content || ''),
+            contentKt: String(desc.contentKt || ''),
+        },
         google: {
-            title: String(raw._google_title || name).trim(),
-            keywords: String(raw._google_keywords || '').trim(),
-            description: String(raw._google_description || '').trim(),
+            title: toCleanString(google.title),
+            keywords: toCleanString(google.keywords),
+            description: toCleanString(google.description),
         },
-        metaWarnings: {
-            missingCategory: Boolean(raw._category_id && !wpCategoryId),
-            missingBrand: Boolean(raw._brand_id && raw._brand_id !== '0' && !wpBrandId),
-        },
+        sizes: Array.isArray(item?.sizes)
+            ? item.sizes.map((s) => ({
+                name: toCleanString(s.name),
+                id: toCleanString(s.id),
+                productId: toCleanString(s.productId),
+                default: normalizeBinaryFlag(s.default, '0'),
+                kho: Math.max(0, toInt(s.kho, 0)),
+                price: s.price ?? null,
+                priceRegular: s.priceRegular ?? null,
+                priceSale: s.priceSale ?? null,
+                thumbnailSrc: toCleanString(s.thumbnailSrc),
+                tukiCode: toCleanString(s.tukiCode),
+            }))
+            : [],
+        colors: Array.isArray(item?.colors)
+            ? item.colors.map((c) => ({
+                name: toCleanString(c.name),
+                id: toCleanString(c.id),
+                productId: toCleanString(c.productId),
+                color: normalizeHexColor(c.color),
+                default: normalizeBinaryFlag(c.default, '0'),
+                stock: normalizeBinaryFlag(c.stock, '0'),
+                kho: Math.max(0, toInt(c.kho, 0)),
+                tukiCode: toCleanString(c.tukiCode),
+                price: c.price ?? null,
+                priceRegular: c.priceRegular ?? null,
+                priceSale: c.priceSale ?? null,
+                files: Array.isArray(c.files)
+                    ? c.files.map((f) => ({
+                        id: toCleanString(f.id),
+                        name: toCleanString(f.name),
+                        colorId: toCleanString(f.colorId),
+                        src: toCleanString(f.src),
+                        ordering: toCleanString(f.ordering, '0') || '0',
+                    }))
+                    : [],
+            }))
+            : [],
     };
 }
 
-function buildProductGraphQLInput(
-    normalized,
-    {
-        mode = 'create',
-        wpId = null,
-        rewrittenDescription = null,
-        existingGoogle = null,
-        includeDescription = true,
-        includeImages = true,
-        includeTaxonomies = mode === 'create',
-        includeAttributes = mode === 'create',
-    } = {}
-) {
-    const descriptionToUse =
-        rewrittenDescription !== null ? rewrittenDescription : normalized.content;
+function resolveTaxonomyIds(item, { categoryMap = {}, brandMap = {} } = {}) {
+    const catLegacyId = toCleanString(item?.categoryLegacyId ?? item?.description?.categoryId);
+    const brandLegacyId = toCleanString(item?.brandLegacyId ?? item?.description?.brandId);
 
-    const googlePayload =
-        mode === 'update' && existingGoogle
-            ? {
-                title: String(existingGoogle.title || normalized.google.title || '').trim(),
-                keywords: String(existingGoogle.keywords || normalized.google.keywords || '').trim(),
-                description: String(existingGoogle.description || normalized.google.description || '').trim(),
-            }
-            : normalized.google;
+    const wpCatId = catLegacyId ? Number(categoryMap[catLegacyId]) || 0 : 0;
+    const wpBrandId = brandLegacyId ? Number(brandMap[brandLegacyId]) || 0 : 0;
+
+    return {
+        catLegacyId,
+        brandLegacyId,
+        categories: wpCatId > 0 ? [wpCatId] : [],
+        brands: wpBrandId > 0 ? [wpBrandId] : [],
+    };
+}
+
+async function buildCreateProductInput(
+    item,
+    { categoryMap = {}, brandMap = {}, dryRun = false, skipMeta = false, logger = null } = {}
+) {
+    const { categories, brands } = resolveTaxonomyIds(item, { categoryMap, brandMap });
+    const images = extractProductImageInputs(item);
+    const attributes = parseTableAttributesFromHtml(item?.description?.contentKt || '');
+    const processedDescription = await rewriteDescriptionHtml(item?.description?.content || '', {
+        dryRun,
+        stripLegacyAnchors: true,
+        logger,
+    });
+
+    const regularPriceNum = normalizePriceNumber(
+        item?.regularPrice ?? item?.info?.priceRegular ?? item?.info?.price
+    );
+    const salePriceNum = resolveSalePrice(
+        regularPriceNum,
+        item?.salePrice ?? item?.info?.priceSale
+    );
 
     const input = {
-        name: normalized.name,
-        ...(includeDescription ? { description: descriptionToUse } : {}),
-        stockStatus: normalized.stockStatus,
-        catalogVisibility: normalized.catalogVisibility,
-        fitgearLegacyProductMeta: {
-            info: {
-                id: normalized.legacyId,
-                userId: normalized.userId,
-                categoryId: normalized.categoryId,
-                stock: normalized.stockFlag,
-                price: normalized.price,
-                priceRegular: normalized.regularPrice,
-                priceSale: normalized.salePrice,
-                url: normalized.url,
-                thumbnailSrc: normalized.thumbnailSrc,
-                published: normalized.publishedFlag,
-                hot: normalized.hot,
-                homeSale: normalized.homeSale,
-                homeSapve: normalized.homeSapve,
-            },
-            description: {
-                title: normalized.name,
-                title2: normalized.title2,
-                brandId: normalized.brandId || '0',
-                warranty: normalized.warranty,
-                status: normalized.status,
-                gift: normalized.gift,
-                linkYt: normalized.linkYt,
-                content: normalized.content,
-                contentKt: normalized.contentKt,
-            },
-            google: googlePayload,
-            sizes: normalized.sizes,
-            colors: normalized.colors,
-        },
+        name: item.name,
+        catalogVisibility: toCatalogVisibilityEnum(item?.info?.published),
+        stockStatus: toStockStatusEnum(item?.info?.stock),
+        featured: item?.info?.hot === '1',
+        description: processedDescription,
     };
 
-    if (mode === 'update') {
-        const numericWpId = Number(wpId);
-        if (!Number.isInteger(numericWpId) || numericWpId <= 0) {
-            throw new Error(`Thiếu wpId (databaseId) hợp lệ khi build UpdateProductInput cho LegacyID=${normalized.legacyId}`);
-        }
-        input.id = String(numericWpId);
+    if (regularPriceNum !== null) {
+        input.regularPrice = regularPriceNum;
+    }
+    if (salePriceNum !== null) {
+        input.salePrice = salePriceNum;
+    }
+    if (categories.length > 0) {
+        input.categories = categories;
+    }
+    if (brands.length > 0) {
+        input.brands = brands;
+    }
+    if (images.length > 0) {
+        input.images = images;
+    }
+    if (attributes.length > 0) {
+        input.attributes = attributes;
+    }
+    if (!skipMeta) {
+        input.fitgearLegacyProductMeta = buildLegacyProductMetaPayload(item);
     }
 
-    if (normalized.regularPrice !== null && normalized.regularPrice > 0) {
-        input.regularPrice = Number(normalized.regularPrice);
-    } else if (mode === 'update') {
+    return input;
+}
+
+async function buildUpdateProductInput(
+    item,
+    databaseId,
+    existingWp = null,
+    {
+        categoryMap = {},
+        brandMap = {},
+        force = false,
+        dryRun = false,
+        skipMeta = false,
+        logger = null,
+    } = {}
+) {
+    const numericDbId = Number(databaseId || existingWp?.databaseId) || 0;
+    if (!numericDbId) {
+        throw new Error(`Thiếu databaseId hợp lệ để cập nhật sản phẩm #${item?.legacyId || ''}`);
+    }
+
+    const { categories, brands } = resolveTaxonomyIds(item, { categoryMap, brandMap });
+
+    const regularPriceNum = normalizePriceNumber(
+        item?.regularPrice ?? item?.info?.priceRegular ?? item?.info?.price
+    );
+    const salePriceNum = resolveSalePrice(
+        regularPriceNum,
+        item?.salePrice ?? item?.info?.priceSale
+    );
+
+    const input = {
+        id: numericDbId,
+        catalogVisibility: toCatalogVisibilityEnum(item?.info?.published),
+        stockStatus: toStockStatusEnum(item?.info?.stock),
+        featured: item?.info?.hot === '1',
+    };
+
+    if (regularPriceNum !== null) {
+        input.regularPrice = regularPriceNum;
+    } else if (existingWp?.regularPrice !== null && existingWp?.regularPrice !== undefined) {
         input.regularPrice = null;
     }
 
-    if (
-        normalized.salePrice !== null &&
-        normalized.salePrice > 0 &&
-        normalized.regularPrice !== null &&
-        normalized.salePrice < normalized.regularPrice
-    ) {
-        input.salePrice = Number(normalized.salePrice);
-    } else if (mode === 'update') {
+    if (salePriceNum !== null) {
+        input.salePrice = salePriceNum;
+    } else if (existingWp?.salePrice !== null && existingWp?.salePrice !== undefined) {
         input.salePrice = null;
     }
 
-    if (includeTaxonomies) {
-        if (normalized.wpCategoryId) {
-            input.categories = [Number(normalized.wpCategoryId)];
+    if (categories.length > 0) {
+        input.categories = categories;
+    }
+    if (brands.length > 0) {
+        input.brands = brands;
+    }
+
+    if (force) {
+        input.name = item.name;
+        const images = extractProductImageInputs(item);
+        const attributes = parseTableAttributesFromHtml(item?.description?.contentKt || '');
+        input.description = await rewriteDescriptionHtml(item?.description?.content || '', {
+            dryRun,
+            stripLegacyAnchors: true,
+            logger,
+        });
+
+        if (images.length > 0) {
+            input.images = images;
         }
-        if (normalized.wpBrandId) {
-            input.brands = [Number(normalized.wpBrandId)];
+        if (attributes.length > 0) {
+            input.attributes = attributes;
         }
     }
 
-    if (includeImages && Array.isArray(normalized.images) && normalized.images.length > 0) {
-        input.images = normalized.images;
-    }
-
-    if (includeAttributes && Array.isArray(normalized.attributes) && normalized.attributes.length > 0) {
-        input.attributes = normalized.attributes;
+    if (!skipMeta) {
+        input.fitgearLegacyProductMeta = buildLegacyProductMetaPayload(item);
     }
 
     return input;
 }
 
 module.exports = {
-    mapSizes,
-    mapColorFiles,
-    mapColors,
-    extractProductImagesFromColors,
-    parseContentKtTableToAttributes,
-    normalizeLegacyProduct,
-    buildProductGraphQLInput,
+    normalizeBinaryFlag,
+    normalizeStatusCode,
+    normalizeHexColor,
+    resolveAbsoluteMediaUrl,
+    isIgnoredProductImage,
+    parseLegacyRawFloat,
+    parseWpPriceNumber,
+    resolveSalePrice,
+    mapLegacyProduct,
+    mapLegacySizeRow,
+    mapLegacyColorFileRow,
+    mapLegacyColorRow,
+    attachVariationsToProduct,
+    mapWpProduct,
+    extractProductImageInputs,
+    parseTableAttributesFromHtml,
+    buildLegacyProductMetaPayload,
+    resolveTaxonomyIds,
+    buildCreateProductInput,
+    buildUpdateProductInput,
 };

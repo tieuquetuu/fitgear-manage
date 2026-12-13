@@ -1,71 +1,62 @@
-const { PRODUCT_FILES, LEGACY_PAGE_ROWS } = require('../../../config/env');
-const { fetchLegacyProductPage } = require('../product-client');
-const { writeJsonAtomic, formatDuration } = require('../../../core/transform');
-const { sleep } = require('../../../core/retry');
+const { LEGACY_ENDPOINTS } = require('../../../config/env');
+const { writeJsonAtomic, toCleanString, formatDuration } = require('../../../core/transform');
+const { fetchLegacyProductsRaw } = require('../product-client');
+const { mapLegacyProduct } = require('../product-mapper');
 
-async function runStep1FetchLegacyProducts({
-    logger,
-    rowsPerPage = LEGACY_PAGE_ROWS,
-    delayMs = 250,
-    onlyId = '',
-    limit = 0,
-} = {}) {
-    const startedAt = Date.now();
-    logger.step(1, `Tải danh sách sản phẩm từ website cũ (tối đa ${rowsPerPage} rows/request) -> legacy-products.json`);
+async function stepFetchLegacy({ outputFile, onlyId = '', limit = 0, log } = {}) {
+    const startedAt = performance.now();
+    log?.step?.(1, 'Tải danh sách sản phẩm từ website cũ (Legacy)');
+    log?.dim?.(`Endpoint: POST ${LEGACY_ENDPOINTS.GET_PRODUCT}`);
 
-    const firstPage = await fetchLegacyProductPage(1, rowsPerPage, logger);
-    const total = firstPage.total;
-    const totalPages = Math.max(1, Math.ceil(total / rowsPerPage));
+    const rawRows = await fetchLegacyProductsRaw({ onlyId, limit, logger: log });
 
-    const productMap = new Map();
-    for (const item of firstPage.rows) {
-        const key = String(item.id ?? item._old_id ?? productMap.size).trim();
-        productMap.set(key, item);
+    const dedupMap = new Map();
+    let duplicateCount = 0;
+    let invalidCount = 0;
+
+    for (const row of rawRows) {
+        const mapped = mapLegacyProduct(row);
+        if (!mapped) {
+            invalidCount += 1;
+            continue;
+        }
+
+        const idKey = toCleanString(mapped.legacyId);
+        if (dedupMap.has(idKey)) {
+            duplicateCount += 1;
+            log?.warn?.(`Phát hiện sản phẩm trùng legacyId=#${idKey} ("${mapped.name}") trong dữ liệu nguồn -> giữ bản ghi đầu tiên.`);
+            continue;
+        }
+
+        dedupMap.set(idKey, mapped);
     }
 
-    logger.progress(
-        `Trang 1/${totalPages}: nhận ${firstPage.rows.length} dòng | Tổng hệ thống cũ: ${total} sản phẩm`
+    const items = Array.from(dedupMap.values());
+    const payload = {
+        fetchedAt: new Date().toISOString(),
+        source: 'legacy',
+        endpoint: LEGACY_ENDPOINTS.GET_PRODUCT,
+        total: items.length,
+        rawCount: rawRows.length,
+        duplicateCount,
+        invalidCount,
+        items,
+    };
+
+    if (outputFile) {
+        writeJsonAtomic(outputFile, payload);
+        log?.dim?.(`Đã lưu danh sách sản phẩm thô tại: ${outputFile}`);
+    }
+
+    const elapsed = formatDuration(performance.now() - startedAt);
+    log?.success?.(
+        `Hoàn tất Bước 1: ${items.length} sản phẩm hợp lệ (trùng bỏ qua=${duplicateCount}, lỗi thiếu trường=${invalidCount}) [${elapsed}]`
     );
 
-    for (let page = 2; page <= totalPages; page++) {
-        if (onlyId && productMap.has(onlyId)) {
-            logger.info(`Đã tìm thấy sản phẩm ID=${onlyId} ở trang trước, dừng tải thêm trang.`);
-            break;
-        }
-        if (limit > 0 && productMap.size >= limit && !onlyId) {
-            logger.info(`Đã đạt giới hạn --limit=${limit}, dừng tải thêm trang.`);
-            break;
-        }
-
-        await sleep(delayMs);
-        const pageData = await fetchLegacyProductPage(page, rowsPerPage, logger);
-        for (const item of pageData.rows) {
-            const key = String(item.id ?? item._old_id ?? productMap.size).trim();
-            productMap.set(key, item);
-        }
-
-        logger.progress(
-            `Trang ${page}/${totalPages}: nhận ${pageData.rows.length} dòng | Đã gom: ${productMap.size}/${total}`
-        );
-
-        if (pageData.rows.length === 0) break;
-    }
-
-    let allProducts = Array.from(productMap.values());
-    if (onlyId) {
-        allProducts = allProducts.filter((p) => String(p.id ?? p._old_id ?? '').trim() === onlyId);
-    } else if (limit > 0) {
-        allProducts = allProducts.slice(0, limit);
-    }
-
-    writeJsonAtomic(PRODUCT_FILES.LEGACY_PRODUCTS, allProducts);
-    logger.success(
-        `Bước 1 hoàn tất: Đã lưu ${allProducts.length} sản phẩm vào ${PRODUCT_FILES.LEGACY_PRODUCTS} (${formatDuration(Date.now() - startedAt)})`
-    );
-
-    return allProducts;
+    return payload;
 }
 
 module.exports = {
-    runStep1FetchLegacyProducts,
+    stepFetchLegacy,
+    fetchLegacyProducts: stepFetchLegacy,
 };
