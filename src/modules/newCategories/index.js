@@ -1,50 +1,101 @@
+const fs = require('fs');
+const { getModulePaths } = require('../../config/env');
 const { createLogger } = require('../../core/logger');
-const { formatDuration } = require('../../core/transform');
-const { runStep1FetchLegacy } = require('./steps/01-fetch-legacy');
-const { runStep2FetchWp } = require('./steps/02-fetch-wp');
-const { runStep3Diff } = require('./steps/03-diff');
-const { runStep4PushWp } = require('./steps/04-push-wp');
+const { formatDuration, toCleanString } = require('../../core/transform');
+const { runStepFetchLegacy } = require('./steps/01-fetch-legacy');
+const { runStepFetchWp } = require('./steps/02-fetch-wp');
+const { runStepDiff } = require('./steps/03-diff');
+const { runStepPushWp } = require('./steps/04-push-wp');
 
-const VALID_STEPS = new Set(['all', 'fetch', 'wp', 'diff', 'push']);
+const VALID_STEPS = ['all', 'fetch', 'wp', 'diff', 'push'];
 
-async function runNewCategoriesModule(opts = {}) {
-    const step = opts.step || 'all';
-    if (!VALID_STEPS.has(step)) {
+function resetModuleFiles(paths, logger = null) {
+    const filesToClear = [
+        paths.legacyRawFile,
+        paths.wpRawFile,
+        paths.diffFile,
+        paths.pushCheckpointFile,
+        paths.checkpointFile,
+    ];
+
+    for (const filePath of filesToClear) {
+        if (fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+            if (logger) {
+                logger.dim(`Đã xóa file cache/checkpoint cũ: ${filePath}`);
+            }
+        }
+    }
+}
+
+async function runNewCategoriesModule(options = {}) {
+    const startTime = Date.now();
+    const step = String(options.step || 'all').trim().toLowerCase();
+
+    if (!VALID_STEPS.includes(step)) {
         throw new Error(
-            `Bước không hợp lệ cho module newCategories: "${step}". Các bước hợp lệ: ${[...VALID_STEPS].join(', ')}`
+            `Bước "${step}" không hợp lệ cho module newCategories. Các bước hợp lệ: ${VALID_STEPS.join(', ')}`
         );
     }
 
-    const logger = createLogger('newCategories', step);
-    const totalStart = Date.now();
+    const logger = options.logger || createLogger('newCategories', step);
+    const paths = getModulePaths('newCategories');
 
-    logger.banner(`FITGEAR-MANAGE [NEW_CATEGORIES] (step=${step}, dryRun=${opts.dryRun || false})`);
-    logger.info(`File log chi tiết: ${logger.logFilePath}`);
+    const activeFlags = [
+        `step=${step}`,
+        options.dryRun ? 'dry-run' : '',
+        options.force ? 'force' : '',
+        toCleanString(options.onlyMode) ? `mode=${toCleanString(options.onlyMode)}` : '',
+        toCleanString(options.onlyId) ? `id=${toCleanString(options.onlyId)}` : '',
+        Number(options.limit || 0) > 0 ? `limit=${Number(options.limit)}` : '',
+        options.debugPayload ? 'debug-payload' : '',
+        options.reset ? 'reset' : '',
+        options.resetPush && !options.reset ? 'reset-push' : '',
+    ].filter(Boolean);
 
-    if (step === 'all' || step === 'fetch') {
-        await runStep1FetchLegacy({ logger, onlyId: opts.onlyId, limit: opts.limit });
-    }
-    if (step === 'all' || step === 'wp') {
-        await runStep2FetchWp({ logger, limit: opts.onlyId ? 0 : opts.limit });
-    }
-    if (step === 'all' || step === 'diff') {
-        await runStep3Diff({ logger, onlyId: opts.onlyId, limit: opts.limit });
-    }
-    if (step === 'all' || step === 'push') {
-        await runStep4PushWp({
-            logger,
-            dryRun: opts.dryRun,
-            onlyMode: opts.onlyMode,
-            onlyId: opts.onlyId,
-            limit: opts.limit,
-            resetPush: opts.resetPush,
-            debugPayload: opts.debugPayload,
-        });
+    logger.banner(`MODULE: NEW CATEGORIES (DANH MỤC BÀI VIẾT) | ${activeFlags.join(' | ')}`);
+
+    if (options.reset) {
+        logger.warn('Đang chạy với --reset: xóa toàn bộ dữ liệu trung gian và checkpoint của newCategories...');
+        resetModuleFiles(paths, logger);
     }
 
-    logger.success(`Hoàn tất module [newCategories] trong ${formatDuration(Date.now() - totalStart)}.`);
+    const results = {};
+
+    try {
+        if (step === 'all' || step === 'fetch') {
+            results.fetch = await runStepFetchLegacy(options, logger);
+        }
+
+        if (step === 'all' || step === 'wp') {
+            results.wp = await runStepFetchWp(options, logger);
+        }
+
+        if (step === 'all' || step === 'diff') {
+            results.diff = await runStepDiff(options, logger);
+        }
+
+        if (step === 'all' || step === 'push') {
+            results.push = await runStepPushWp(options, logger);
+        }
+
+        const elapsed = formatDuration(Date.now() - startTime);
+        logger.success(`Module newCategories hoàn tất sau ${elapsed}. Log: ${logger.logFilePath}`);
+
+        return {
+            module: 'newCategories',
+            step,
+            elapsed,
+            results,
+        };
+    } catch (err) {
+        const elapsed = formatDuration(Date.now() - startTime);
+        logger.error(`Module newCategories dừng do lỗi nghiêm trọng sau ${elapsed}: ${err.message}`, err);
+        throw err;
+    }
 }
 
 module.exports = {
     runNewCategoriesModule,
+    run: runNewCategoriesModule,
 };

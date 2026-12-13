@@ -34,7 +34,7 @@ LEGACY_GET_COLOR_ENDPOINT=/post/getColor
 LEGACY_GET_PRODUCT_FILE_ENDPOINT=/post/getProductFile
 LEGACY_PRODUCT_CATEGORIES_ENDPOINT=/category/getProductTypeRoot
 LEGACY_PRODUCT_BRANDS_ENDPOINT=/category/getBrandTypeRoot
-LEGACY_NEW_CATEGORIES_ENDPOINT=/combobox/getNewsCategory
+LEGACY_NEW_CATEGORIES_ENDPOINT=/category/getNewsTypeRoot
 LEGACY_NEWS_ENDPOINT=/post/getNews
 
 # Tùy chọn Pipeline
@@ -76,6 +76,10 @@ fitgear-manage/
 │   ├── productCategories/
 │   ├── productBrands/
 │   ├── newCategories/
+│   │   ├── legacy-newCategories.json
+│   │   ├── wp-newCategories.json
+│   │   ├── newCategories-diff.json
+│   │   └── push-checkpoint.json
 │   └── news/
 ├── logs/                                 # Log chi tiết có màu theo từng module & logs/errors.log chung
 └── src/
@@ -95,7 +99,15 @@ fitgear-manage/
         │       └── 05-push-wp.js
         ├── productBrands/                # Đồng bộ thương hiệu sản phẩm (4 bước)
         ├── productCategories/            # Đồng bộ danh mục sản phẩm (4 bước)
-        ├── newCategories/                # Đồng bộ danh mục tin tức (4 bước)
+        ├── newCategories/                # Đồng bộ danh mục tin tức (4 bước: fetch -> wp -> diff -> push)
+        │   ├── index.js
+        │   ├── new-category-client.js
+        │   ├── new-category-mapper.js
+        │   └── steps/
+        │       ├── 01-fetch-legacy.js
+        │       ├── 02-fetch-wp.js
+        │       ├── 03-diff.js
+        │       └── 04-push-wp.js
         └── news/                         # Đồng bộ bài viết / tin tức (4 bước, tích hợp media-sync)
 ```
 
@@ -144,6 +156,13 @@ Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa n
   * Pre-check lại danh sách `toCreate` trên WordPress trước khi gọi `createProduct`, tự động chuyển sang `updateProduct` (truyền `id` dạng `Int` `databaseId`) nếu ID đã tồn tại.
   * Lưu tiến độ sau từng sản phẩm vào `data/products/push-checkpoint.json` và `checkpoints/products-checkpoint.json` để hỗ trợ tiếp tục chạy khi bị ngắt giữa chừng (dùng `--reset-push` để đẩy lại từ đầu).
 
+### Chuẩn hóa riêng cho `newCategories` (Pipeline 4 bước)
+
+* **Nguồn dữ liệu & Ánh xạ trường (`01-fetch-legacy.js`, `new-category-mapper.js`):** Gọi `POST` (`application/x-www-form-urlencoded`) tới `/category/getNewsTypeRoot`, làm phẳng cây phân cấp (nếu có) và ánh xạ đầy đủ 20 trường có tiền tố `_` (`_name`, `_key`, `_old_key`, `_old_key_root`, `_type`, `_parent`, `_ordering`, `_published`, `_is_sale`, `_home`, `_image`, `_banner`, `_link`, `_icon`, `_icon2`, `_ads`, `_google_title`, `_google_keywords`, `_google_description` cùng `id`).
+* **Phân tầng cha – con & Tra cứu động (`03-diff.js`, `04-push-wp.js`):** Sắp xếp topo theo độ sâu cây (`treeDepth`) để tạo danh mục gốc trước, sau đó tra cứu `parentDatabaseId` qua `category(id: "...", idType: LEGACY_NEW_CATEGORY_ID)` để gắn cho danh mục con.
+* **Đồng bộ ảnh & Bảo toàn dữ liệu gốc:** Tự động tải các tệp ảnh tương đối từ `${LEGACY_BASE_URL}/files/category/<file>` (`image`, `banner`, `icon`, `icon2`, `ads`) lên WP Media Library (`/wp-json/wp/v2/media`, cache qua `media-checkpoint.json`), đồng thời giữ nguyên giá trị gốc từ API cũ trong `fitgearLegacyNewCategoryMeta`.
+* **Cập nhật thông minh & Checkpoint:** Chỉ gọi `updateCategory` khi phát hiện thay đổi thực tế trên trường chuẩn WordPress (`name`, `slug`, `description`, `parentDatabaseId`) hoặc metadata ACF (`info`, `google`), trừ khi bật `--force`. Xuất bảng ánh xạ `legacyId -> databaseId` ra `checkpoints/newCategories-checkpoint.json` phục vụ module `news`.
+
 ## 4. Cách sử dụng CLI
 
 ### Lệnh cơ bản
@@ -172,6 +191,8 @@ node index.js productBrands --dry-run
 node index.js productBrands --id=609 --force
 node index.js productBrands
 node index.js newCategories --dry-run
+node index.js newCategories --id=255 --force --debug-payload
+node index.js newCategories
 node index.js news --limit=10 --dry-run
 
 # Chạy toàn bộ hệ thống theo thứ tự phụ thuộc

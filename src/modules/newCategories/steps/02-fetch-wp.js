@@ -1,68 +1,74 @@
-const { getModulePaths, WP_PAGE_SIZE } = require('../../../config/env');
-const { graphqlRequest, ensureGraphQLAuthenticated } = require('../../../services/wp-graphql');
-const { writeJsonAtomic, formatDuration } = require('../../../core/transform');
+const { getModulePaths } = require('../../../config/env');
+const { writeJsonAtomic } = require('../../../core/transform');
+const { ensureGraphQLAuthenticated } = require('../../../services/wp-graphql');
+const { createNewCategoryClient } = require('../new-category-client');
+const { mapWpCategoryNode } = require('../new-category-mapper');
 
-const PATHS = getModulePaths('newCategories');
+function buildSharedCheckpointPayload(mappedWpItems) {
+    const byLegacyId = {};
+    const map = {};
 
-const GET_WP_CATEGORIES_QUERY = `
-  query GetAllWpCategories($first: Int!, $after: String) {
-    categories(first: $first, after: $after) {
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
-        id
-        databaseId
-        name
-        slug
-        description
-        parentDatabaseId
-      }
+    for (const item of mappedWpItems) {
+        if (!item.legacyId || !item.databaseId) continue;
+        byLegacyId[item.legacyId] = {
+            legacyId: item.legacyId,
+            databaseId: item.databaseId,
+            globalId: item.id,
+            name: item.wpCore.name,
+            slug: item.wpCore.slug,
+            parentLegacyId: item.parentLegacyId || '0',
+            parentDatabaseId: item.wpCore.parentDatabaseId || 0,
+        };
+        map[item.legacyId] = item.databaseId;
     }
-  }
-`;
 
-async function runStep2FetchWp({ logger, pageSize = WP_PAGE_SIZE, limit = 0 } = {}) {
-    const startedAt = Date.now();
-    logger.step(2, 'Lấy danh sách chuyên mục bài viết (categories) trên WPGraphQL -> wp-newCategories.json');
+    return {
+        updatedAt: new Date().toISOString(),
+        totalMapped: Object.keys(map).length,
+        byLegacyId,
+        map,
+    };
+}
 
-    await ensureGraphQLAuthenticated(logger);
+async function runStepFetchWp(options = {}, logger = null) {
+    const paths = getModulePaths('newCategories');
+    const client = createNewCategoryClient({ logger });
 
-    const nodes = [];
-    let after = null;
-    let hasNextPage = true;
-    let pageNum = 0;
+    if (logger) {
+        logger.step(2, 'Tải danh mục bài viết hiện có từ WordPress (WPGraphQL)');
+    }
 
-    while (hasNextPage) {
-        pageNum++;
-        const batchSize = limit > 0 ? Math.min(pageSize, limit - nodes.length) : pageSize;
-        if (batchSize <= 0) break;
+    await ensureGraphQLAuthenticated(logger, false);
 
-        const data = await graphqlRequest(
-            GET_WP_CATEGORIES_QUERY,
-            { first: batchSize, after },
-            { logger, label: `GetWpCategories(page=${pageNum})` }
+    const rawWpNodes = await client.fetchAllWpCategories();
+    const mappedItems = rawWpNodes.map((node) => mapWpCategoryNode(node));
+
+    const mappedWithLegacyId = mappedItems.filter((item) => item.legacyId !== '');
+    const unmappedItems = mappedItems.filter((item) => item.legacyId === '');
+
+    const outputPayload = {
+        fetchedAt: new Date().toISOString(),
+        totalWpCategories: mappedItems.length,
+        totalMappedLegacy: mappedWithLegacyId.length,
+        totalUnmapped: unmappedItems.length,
+        items: mappedItems,
+    };
+
+    writeJsonAtomic(paths.wpRawFile, outputPayload);
+
+    const checkpointPayload = buildSharedCheckpointPayload(mappedWithLegacyId);
+    writeJsonAtomic(paths.checkpointFile, checkpointPayload);
+
+    if (logger) {
+        logger.success(
+            `Đã tải ${mappedItems.length} WP Categories (${mappedWithLegacyId.length} đã gắn legacyId, ${unmappedItems.length} chưa gắn) -> ${paths.wpRawFile}`
         );
-
-        const conn = data?.categories;
-        const pageNodes = Array.isArray(conn?.nodes) ? conn.nodes : [];
-        nodes.push(...pageNodes);
-
-        hasNextPage = Boolean(conn?.pageInfo?.hasNextPage);
-        after = conn?.pageInfo?.endCursor || null;
-
-        logger.progress(`Trang WP #${pageNum}: nhận ${pageNodes.length} chuyên mục | Tổng: ${nodes.length}`);
-        if (pageNodes.length === 0) break;
     }
 
-    writeJsonAtomic(PATHS.wpRawFile, nodes);
-    logger.success(
-        `Bước 2 hoàn tất: Đã lưu ${nodes.length} chuyên mục web mới vào ${PATHS.wpRawFile} (${formatDuration(Date.now() - startedAt)})`
-    );
-    return nodes;
+    return outputPayload;
 }
 
 module.exports = {
-    runStep2FetchWp,
+    runStepFetchWp,
+    buildSharedCheckpointPayload,
 };
