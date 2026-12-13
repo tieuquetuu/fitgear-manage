@@ -8,12 +8,12 @@ const {
 const { mapWpProduct } = require('../product-mapper');
 
 async function stepFetchWp({
-                               outputFile,
-                               pageSize = WP_PAGE_SIZE,
-                               onlyId = '',
-                               legacyIds = [],
-                               log,
-                           } = {}) {
+   outputFile,
+   pageSize = WP_PAGE_SIZE,
+   onlyId = '',
+   legacyIds = [],
+   log,
+} = {}) {
     const startedAt = performance.now();
     const first = Number(pageSize || WP_PAGE_SIZE || 100);
     const cleanOnlyId = toCleanString(onlyId);

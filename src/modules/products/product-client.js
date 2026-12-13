@@ -313,19 +313,44 @@ async function fetchLegacyProductFiles(legacyColorId, { logger = null } = {}) {
     return extractRowsArray(payload);
 }
 
-async function fetchWpProductsPage({ first = 100, after = null, logger = null } = {}) {
-    const data = await graphqlRequest(
-        GET_PRODUCTS_PAGE_QUERY,
-        { first, after },
-        { logger, label: `FetchWpProductsPage(first=${first})` }
-    );
+async function fetchWpProductsPage({ first = 20, after = null, logger = null } = {}) {
+    let currentFirst = Math.max(1, Number(first) || 20);
 
-    return (
-        data?.products || {
-            nodes: [],
-            pageInfo: { hasNextPage: false, endCursor: null },
+    while (true) {
+        try {
+            const data = await graphqlRequest(
+                GET_PRODUCTS_PAGE_QUERY,
+                { first: currentFirst, after },
+                {
+                    logger,
+                    label: `FetchWpProductsPage(first=${currentFirst})`,
+                    maxAttempts: currentFirst > 5 ? 1 : 3,
+                }
+            );
+
+            return (
+                data?.products || {
+                    nodes: [],
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                }
+            );
+        } catch (err) {
+            const isGatewayOrTimeout = /HTTP 502|HTTP 504|timeout|ECONNRESET|socket hang up/i.test(
+                String(err?.message || '')
+            );
+            if (isGatewayOrTimeout && currentFirst > 5) {
+                const nextFirst = Math.max(5, Math.floor(currentFirst / 2));
+                if (logger) {
+                    logger.warn(
+                        `Trang dữ liệu quá nặng (first=${currentFirst}), tự động giảm xuống first=${nextFirst} và thử lại...`
+                    );
+                }
+                currentFirst = nextFirst;
+                continue;
+            }
+            throw err;
         }
-    );
+    }
 }
 
 async function fetchWpProductByLegacyId(legacyId, { logger = null } = {}) {
