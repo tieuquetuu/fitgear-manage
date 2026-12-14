@@ -1,112 +1,178 @@
-const fs = require('fs');
-const { getModulePaths, SHARED_FILES, WP_BASE_URL } = require('../../../config/env');
+const {
+    SHARED_FILES,
+    getModulePaths,
+} = require('../../../config/env');
 const {
     readJsonSafe,
     writeJsonAtomic,
     toCleanString,
-    normalizeHtmlForCompare,
     formatDuration,
 } = require('../../../core/transform');
-const { normalizeLegacyNews } = require('../news-mapper');
+const { lookupWpNewsCategoryIdByLegacyId } = require('../news-client');
+const {
+    extractCheckpointIdMap,
+    normalizeLegacyNewsRecord,
+    compareNewsWithWp,
+} = require('../news-mapper');
 
-const PATHS = getModulePaths('news');
+async function step03Diff(opts = {}, logger = null) {
+    const startTime = Date.now();
+    const paths = getModulePaths('news');
 
-async function runStep3Diff({ logger, onlyId = '', limit = 0 } = {}) {
-    const startedAt = Date.now();
-    logger.step(3, 'Đối chiếu tin tức 2 bên -> news-diff.json');
-
-    if (!fs.existsSync(PATHS.legacyRawFile)) {
-        throw new Error(`Không tìm thấy ${PATHS.legacyRawFile}. Hãy chạy --step=fetch trước.`);
-    }
-    if (!fs.existsSync(PATHS.wpRawFile)) {
-        throw new Error(`Không tìm thấy ${PATHS.wpRawFile}. Hãy chạy --step=wp trước.`);
-    }
-
-    let legacyRows = readJsonSafe(PATHS.legacyRawFile, []);
-    const wpNodes = readJsonSafe(PATHS.wpRawFile, []);
-    const newsCp = readJsonSafe(PATHS.checkpointFile, { synced: {} });
-    const newCatCp = readJsonSafe(SHARED_FILES.NEW_CATEGORIES_CHECKPOINT, { synced: {} });
-
-    if (onlyId) {
-        legacyRows = legacyRows.filter((item) => toCleanString(item.id) === onlyId);
-    } else if (limit > 0) {
-        legacyRows = legacyRows.slice(0, limit);
+    if (logger) {
+        logger.step(3, 'Đối chiếu dữ liệu tin tức cũ với WordPress CMS (Diff)');
     }
 
-    const wpBySlug = new Map();
-    for (const wp of wpNodes) {
-        if (wp.slug) wpBySlug.set(String(wp.slug).toLowerCase(), wp);
+    const legacyData = readJsonSafe(paths.legacyRawFile, null);
+    if (!legacyData || !Array.isArray(legacyData.items)) {
+        throw new Error('Chưa có dữ liệu data/news/legacy-news.json. Hãy chạy bước 1 (--step=fetch) trước.');
+    }
+
+    const wpData = readJsonSafe(paths.wpRawFile, { items: [] });
+    const wpItems = Array.isArray(wpData?.items) ? wpData.items : [];
+
+    // Nạp ánh xạ danh mục bài viết từ checkpoint newCategories
+    const rawCatCheckpoint = readJsonSafe(SHARED_FILES.NEW_CATEGORIES_CHECKPOINT, {});
+    const categoryIdMap = extractCheckpointIdMap(rawCatCheckpoint);
+
+    if (logger) {
+        logger.info(`Đã nạp ${Object.keys(categoryIdMap).length} ánh xạ danh mục tin tức từ newCategories-checkpoint.json`);
+    }
+
+    // Lập chỉ mục bài viết trên WP theo legacyId (fg_info_id)
+    const wpByLegacyId = new Map();
+    for (const post of wpItems) {
+        const legacyId = toCleanString(post?.fitgearLegacyNewMeta?.info?.id);
+        if (legacyId) {
+            wpByLegacyId.set(legacyId, post);
+        }
+    }
+
+    // Lọc danh sách đầu vào theo --id và --limit nếu có
+    let sourceItems = legacyData.items;
+    if (opts.onlyId) {
+        sourceItems = sourceItems.filter((item) => toCleanString(item?.id) === opts.onlyId);
+    } else if (opts.limit > 0) {
+        sourceItems = sourceItems.slice(0, opts.limit);
+    }
+
+    // Fallback tra cứu động trên WPGraphQL nếu có _category_id chưa nằm trong checkpoint
+    const missingCatIds = new Set();
+    for (const raw of sourceItems) {
+        const catId = toCleanString(raw?._category_id);
+        if (catId && catId !== '0' && !categoryIdMap[catId]) {
+            missingCatIds.add(catId);
+        }
+    }
+
+    if (missingCatIds.size > 0 && logger) {
+        logger.info(`Phát hiện ${missingCatIds.size} mã danh mục chưa có trong checkpoint, đang tra cứu bổ sung trên WPGraphQL...`);
+    }
+
+    for (const missingCatId of missingCatIds) {
+        const resolvedWpCatId = await lookupWpNewsCategoryIdByLegacyId(missingCatId, { logger });
+        if (resolvedWpCatId) {
+            categoryIdMap[missingCatId] = resolvedWpCatId;
+        }
     }
 
     const createList = [];
     const updateList = [];
-    const skipList = [];
+    const skippedList = [];
+    const unchangedList = [];
+    const unmappedCategoryIds = new Set();
 
-    for (const raw of legacyRows) {
-        const legacyId = toCleanString(raw.id);
-        const catLegacyId = toCleanString(raw._category_id ?? raw.category_id);
-        const wpCategoryId = catLegacyId ? newCatCp.synced?.[catLegacyId]?.wpId || null : null;
-
-        const normalized = normalizeLegacyNews(raw, { wpCategoryId });
-        const syncedEntry = newsCp.synced?.[legacyId];
-        const existingWp =
-            (syncedEntry?.wpId && wpNodes.find((n) => Number(n.databaseId) === Number(syncedEntry.wpId))) ||
-            (normalized.slug ? wpBySlug.get(normalized.slug.toLowerCase()) : null) ||
-            null;
-
-        if (!existingWp) {
-            createList.push({
-                action: 'create',
-                legacyId,
-                name: normalized.title,
-                normalized,
-            });
+    for (const raw of sourceItems) {
+        const normalized = normalizeLegacyNewsRecord(raw, categoryIdMap);
+        if (!normalized.legacyId) {
+            if (logger) {
+                logger.warn(`Bỏ qua bản ghi thiếu trường id: ${JSON.stringify(raw).slice(0, 120)}`);
+            }
             continue;
         }
 
-        const changedFields = [];
-        if (toCleanString(existingWp.title) !== normalized.title) changedFields.push('title');
-        if (
-            normalizeHtmlForCompare(existingWp.content || '', WP_BASE_URL) !==
-            normalizeHtmlForCompare(normalized.content || '', WP_BASE_URL)
-        ) {
-            changedFields.push('content');
+        if (normalized.missingCategoryMapping) {
+            unmappedCategoryIds.add(normalized.legacyCategoryId);
         }
 
-        if (changedFields.length === 0) {
-            skipList.push({ legacyId, wpId: existingWp.databaseId, name: normalized.title });
-        } else {
+        const existingWpPost = wpByLegacyId.get(normalized.legacyId) || null;
+        const existingWpFeaturedImageId = existingWpPost
+            ? Number(existingWpPost?.featuredImage?.node?.databaseId || 0) || null
+            : null;
+        const diffResult = compareNewsWithWp(normalized, existingWpPost);
+
+        const entry = {
+            legacyId: normalized.legacyId,
+            wpId: existingWpPost ? Number(existingWpPost.databaseId) : null,
+            wpGlobalId: existingWpPost ? existingWpPost.id : null,
+            wpFeaturedImageId: existingWpFeaturedImageId,
+            title: normalized.title,
+            status: normalized.status,
+            date: normalized.date,
+            legacyCategoryId: normalized.legacyCategoryId,
+            wpCategoryId: normalized.wpCategoryId,
+            tagCount: normalized.tagNames.length,
+            reasons: diffResult.reasons,
+            normalized,
+        };
+
+        if (diffResult.action === 'create') {
+            createList.push(entry);
+        } else if (diffResult.action === 'update') {
+            updateList.push(entry);
+        } else if (diffResult.action === 'skipped') {
+            if (opts.force) {
+                updateList.push({
+                    ...entry,
+                    reasons: [...diffResult.reasons, 'forced'],
+                });
+            } else {
+                skippedList.push(entry);
+            }
+        } else if (opts.force && existingWpPost) {
             updateList.push({
-                action: 'update',
-                legacyId,
-                wpId: existingWp.databaseId,
-                globalId: existingWp.id,
-                name: normalized.title,
-                changedFields,
-                normalized,
+                ...entry,
+                reasons: ['forced'],
             });
+        } else {
+            unchangedList.push(entry);
         }
     }
 
-    const diffReport = {
-        summary: {
-            generatedAt: new Date().toISOString(),
-            createCount: createList.length,
-            updateCount: updateList.length,
-            skipCount: skipList.length,
+    if (unmappedCategoryIds.size > 0 && logger) {
+        logger.warn(
+            `Có ${unmappedCategoryIds.size} mã danh mục cũ chưa tìm thấy trên WP (${Array.from(unmappedCategoryIds).join(', ')}). Các bài thuộc nhóm này vẫn đồng bộ nhưng bỏ qua gán categories.`
+        );
+    }
+
+    const diffSummary = {
+        generatedAt: new Date().toISOString(),
+        force: Boolean(opts.force),
+        counts: {
+            totalEvaluated: sourceItems.length,
+            create: createList.length,
+            update: updateList.length,
+            skipped: skippedList.length,
+            unchanged: unchangedList.length,
         },
+        unmappedCategoryIds: Array.from(unmappedCategoryIds),
         create: createList,
         update: updateList,
-        skip: skipList,
+        skipped: skippedList,
+        unchanged: unchangedList,
     };
 
-    writeJsonAtomic(PATHS.diffFile, diffReport);
-    logger.success(
-        `Bước 3 hoàn tất: Tạo mới=${createList.length} | Cập nhật=${updateList.length} | Bỏ qua=${skipList.length} (${formatDuration(Date.now() - startedAt)})`
-    );
-    return diffReport;
+    writeJsonAtomic(paths.diffFile, diffSummary);
+
+    if (logger) {
+        logger.success(
+            `Hoàn tất đối chiếu (${sourceItems.length} bài): Tạo mới=${createList.length} | Cập nhật=${updateList.length} | Bỏ qua (chỉ khác HTML/tiêu đề)=${skippedList.length} | Không đổi=${unchangedList.length} (${formatDuration(Date.now() - startTime)})`
+        );
+    }
+
+    return diffSummary;
 }
 
 module.exports = {
-    runStep3Diff,
+    step03Diff,
 };

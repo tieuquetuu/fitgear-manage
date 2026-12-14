@@ -81,6 +81,10 @@ fitgear-manage/
 │   │   ├── newCategories-diff.json
 │   │   └── push-checkpoint.json
 │   └── news/
+│       ├── legacy-news.json
+│       ├── wp-news.json
+│       ├── news-diff.json
+│       └── push-checkpoint.json
 ├── logs/                                 # Log chi tiết có màu theo từng module & logs/errors.log chung
 └── src/
     ├── config/env.js                     # Nạp .env, alias module & quản lý đường dẫn
@@ -108,7 +112,15 @@ fitgear-manage/
         │       ├── 02-fetch-wp.js
         │       ├── 03-diff.js
         │       └── 04-push-wp.js
-        └── news/                         # Đồng bộ bài viết / tin tức (4 bước, tích hợp media-sync)
+        └── news/                         # Đồng bộ bài viết / tin tức (4 bước: fetch -> wp -> diff -> push)
+            ├── index.js
+            ├── news-client.js
+            ├── news-mapper.js
+            └── steps/
+                ├── 01-fetch-legacy.js
+                ├── 02-fetch-wp.js
+                ├── 03-diff.js
+                └── 04-push-wp.js
 ```
 
 ## 3. Quy tắc đồng bộ dữ liệu
@@ -163,6 +175,24 @@ Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa n
 * **Đồng bộ ảnh & Bảo toàn dữ liệu gốc:** Tự động tải các tệp ảnh tương đối từ `${LEGACY_BASE_URL}/files/category/<file>` (`image`, `banner`, `icon`, `icon2`, `ads`) lên WP Media Library (`/wp-json/wp/v2/media`, cache qua `media-checkpoint.json`), đồng thời giữ nguyên giá trị gốc từ API cũ trong `fitgearLegacyNewCategoryMeta`.
 * **Cập nhật thông minh & Checkpoint:** Chỉ gọi `updateCategory` khi phát hiện thay đổi thực tế trên trường chuẩn WordPress (`name`, `slug`, `description`, `parentDatabaseId`) hoặc metadata ACF (`info`, `google`), trừ khi bật `--force`. Xuất bảng ánh xạ `legacyId -> databaseId` ra `checkpoints/newCategories-checkpoint.json` phục vụ module `news`.
 
+### Chuẩn hóa & Đối chiếu riêng cho `news` (Pipeline 4 bước)
+
+* **Tải dữ liệu & Phân trang chịu tải (`01-fetch-legacy.js`, `02-fetch-wp.js`, `news-client.js`):**
+  * Tải danh sách bài viết từ `/post/getNews` (phân trang `page`/`rows`) lưu vào `data/news/legacy-news.json`.
+  * Truy vấn toàn bộ bài viết trên WordPress (bao gồm cả trạng thái `PUBLISH`, `PRIVATE`, `DRAFT`) kèm `featuredImage`, `categories`, `tags` và `fitgearLegacyNewMeta`; tự động giảm `first` nếu gặp lỗi gateway/timeout (`HTTP 502`/`504`) và đồng bộ `legacyId -> wpPostId` ra `checkpoints/news-checkpoint.json`.
+* **Quy tắc chuyển đổi trường dữ liệu (`news-mapper.js`):**
+  * **Trạng thái (`status`):** `_published === "1"` -> `PUBLISH`, ngược lại -> `PRIVATE`.
+  * **Ngày đăng (`date`):** Chuyển đổi định dạng `DD/MM/YYYY` (hoặc `DD/MM/YYYY HH:mm:ss`) từ `_create_at` sang `YYYY/MM/DD` (e.g. `13/12/2026` -> `2026/12/13`) để WordPress lưu đúng thời gian gốc.
+  * **Chuyên mục (`categories`):** Ánh xạ `_category_id` sang `wpCategoryId` thông qua `checkpoints/newCategories-checkpoint.json` (tự động fallback truy vấn `category(id, idType: LEGACY_NEW_CATEGORY_ID)` nếu thiếu trong checkpoint) và truyền `{ append: false, nodes: [{ id }] }`.
+  * **Thẻ từ khóa (`tags`):** Tách chuỗi `_google_keywords` theo dấu `,` hoặc `;`, decode HTML entities, loại bỏ trùng lặp không phân biệt hoa/thường và truyền `{ append: false, nodes: [{ name }] }`.
+  * **Mô tả ngắn (`excerpt`) & Metadata gốc:** Decode HTML entities của `_google_description` làm `excerpt`; giữ nguyên toàn bộ dữ liệu gốc từ API cũ trong `fitgearLegacyNewMeta` (`info`, `description`, `google`).
+* **Đồng bộ ảnh đại diện (`image: PostImageInput`) & Ảnh/Link nội dung (`content`):**
+  * **Ảnh đại diện (`featuredImage`):** Chuẩn hóa URL từ `_thumbnail_src` (hoặc fallback `${LEGACY_BASE_URL}/files/news/${_image}`), upload qua `ensureWpMediaAsset` lên `/wp-json/wp/v2/media` (cache tại `checkpoints/media-checkpoint.json`) và truyền `image: { id, altText, title }`. **Quy tắc bảo toàn:** chỉ gán ảnh đại diện khi **tạo mới (`createPost`)**, khi **bài trên WordPress chưa có `featuredImage`**, hoặc khi chạy kèm cờ **`--force`**.
+  * **Nội dung chi tiết (`content`):** Xử lý qua `rewriteDescriptionHtml` (`stripLegacyAnchors: false`) để tải toàn bộ ảnh nội dung (`/files/common/...`) lên WP Media Library và chuyển các liên kết nội bộ `https://fitgearshop.vn/...` thành đường dẫn tương đối `/...`.
+* **Đối chiếu thông minh & Bảo toàn nội dung biên tập (`03-diff.js`, `04-push-wp.js`):**
+  * So sánh 2 nhóm tiêu chí: **Cấu trúc & Metadata** (`status`, `date` theo `YYYY-MM-DD`, `categories`, `tags`, `excerpt`, trạng thái thiếu `featuredImage`, và 16 trường con trong `fitgearLegacyNewMeta`) và **Nội dung biên tập** (`title`, `content` đã chuẩn hóa HTML).
+  * Nếu bài viết chỉ khác `title` hoặc `content` (cấu trúc và metadata giống hệt), hệ thống phân loại vào `skipped` để bảo vệ phần chỉnh sửa thủ công của biên tập viên trên CMS (chỉ ghi đè khi chạy kèm `--force`).
+
 ## 4. Cách sử dụng CLI
 
 ### Lệnh cơ bản
@@ -193,7 +223,9 @@ node index.js productBrands
 node index.js newCategories --dry-run
 node index.js newCategories --id=255 --force --debug-payload
 node index.js newCategories
-node index.js news --limit=10 --dry-run
+node index.js news --id=17927 --dry-run --debug-payload
+node index.js news --limit=20 --dry-run
+node index.js news
 
 # Chạy toàn bộ hệ thống theo thứ tự phụ thuộc
 node index.js all --dry-run
@@ -210,7 +242,7 @@ node index.js all
 | `--id=<legacyId>` | Chỉ xử lý 1 mã ID cụ thể từ website cũ |
 | `--limit=<số>` | Giới hạn số lượng bản ghi xử lý |
 | `--concurrency=<số>` | Số luồng song song khi lấy biến thể sản phẩm (mặc định: `10`) |
-| `--force` | Ép cập nhật lại toàn bộ trường (kể cả `name`, `description`, `images`, `attributes`) và bỏ qua `push-checkpoint` |
+| `--force` | Ép cập nhật lại toàn bộ trường (kể cả `name`/`title`, `description`/`content`, `image`/`images`, `attributes`) và bỏ qua `push-checkpoint` |
 | `--reset` | Xóa toàn bộ cache/checkpoint của module hiện tại và chạy lại từ đầu |
 | `--reset-variations` | *(products)* Bỏ qua `variations-checkpoint.json`, tải lại biến thể từ web cũ |
 | `--reset-push` | Bỏ qua `push-checkpoint.json` ở bước `push` |

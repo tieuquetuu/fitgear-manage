@@ -1,78 +1,75 @@
-const { getModulePaths, WP_PAGE_SIZE } = require('../../../config/env');
-const { graphqlRequest, ensureGraphQLAuthenticated } = require('../../../services/wp-graphql');
-const { writeJsonAtomic, formatDuration } = require('../../../core/transform');
+const {
+    WP_GRAPHQL_URL,
+    SHARED_FILES,
+    getModulePaths,
+} = require('../../../config/env');
+const {
+    toCleanString,
+    writeJsonAtomic,
+    formatDuration,
+} = require('../../../core/transform');
+const { ensureGraphQLAuthenticated } = require('../../../services/wp-graphql');
+const { fetchAllWpPosts, DEFAULT_POSTS_PAGE_SIZE } = require('../news-client');
 
-const PATHS = getModulePaths('news');
+async function step02FetchWp(opts = {}, logger = null) {
+    const startTime = Date.now();
+    const paths = getModulePaths('news');
 
-const GET_WP_POSTS_QUERY = `
-  query GetAllWpPosts($first: Int!, $after: String) {
-    posts(first: $first, after: $after) {
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
-        id
-        databaseId
-        title
-        slug
-        status
-        date
-        content(format: RAW)
-        excerpt(format: RAW)
-        categories(first: 20) {
-          nodes {
-            id
-            databaseId
-            name
-            slug
-          }
-        }
-      }
+    if (logger) {
+        logger.step(2, 'Tải danh sách bài viết hiện có trên WordPress CMS');
+        logger.dim(`GraphQL: ${WP_GRAPHQL_URL} (pageSize=${DEFAULT_POSTS_PAGE_SIZE})`);
     }
-  }
-`;
-
-async function runStep2FetchWp({ logger, pageSize = WP_PAGE_SIZE, limit = 0 } = {}) {
-    const startedAt = Date.now();
-    logger.step(2, 'Lấy danh sách bài viết (posts) trên WPGraphQL -> wp-news.json');
 
     await ensureGraphQLAuthenticated(logger);
 
-    const nodes = [];
-    let after = null;
-    let hasNextPage = true;
-    let pageNum = 0;
+    const posts = await fetchAllWpPosts({
+        pageSize: DEFAULT_POSTS_PAGE_SIZE,
+        logger,
+    });
 
-    while (hasNextPage) {
-        pageNum++;
-        const batchSize = limit > 0 ? Math.min(pageSize, limit - nodes.length) : pageSize;
-        if (batchSize <= 0) break;
+    const legacyToWpMap = {};
+    let unmappedCount = 0;
 
-        const data = await graphqlRequest(
-            GET_WP_POSTS_QUERY,
-            { first: batchSize, after },
-            { logger, label: `GetWpPosts(page=${pageNum})` }
-        );
-
-        const conn = data?.posts;
-        const pageNodes = Array.isArray(conn?.nodes) ? conn.nodes : [];
-        nodes.push(...pageNodes);
-
-        hasNextPage = Boolean(conn?.pageInfo?.hasNextPage);
-        after = conn?.pageInfo?.endCursor || null;
-
-        logger.progress(`Trang WP #${pageNum}: nhận ${pageNodes.length} bài viết | Tổng: ${nodes.length}`);
-        if (pageNodes.length === 0) break;
+    for (const post of posts) {
+        const legacyId = toCleanString(post?.fitgearLegacyNewMeta?.info?.id);
+        const dbId = Number(post?.databaseId || 0);
+        if (legacyId && dbId > 0) {
+            legacyToWpMap[legacyId] = dbId;
+        } else {
+            unmappedCount += 1;
+        }
     }
 
-    writeJsonAtomic(PATHS.wpRawFile, nodes);
-    logger.success(
-        `Bước 2 hoàn tất: Đã lưu ${nodes.length} bài viết web mới vào ${PATHS.wpRawFile} (${formatDuration(Date.now() - startedAt)})`
-    );
-    return nodes;
+    const wpPayload = {
+        fetchedAt: new Date().toISOString(),
+        graphqlUrl: WP_GRAPHQL_URL,
+        total: posts.length,
+        mappedCount: Object.keys(legacyToWpMap).length,
+        unmappedCount,
+        items: posts,
+    };
+
+    writeJsonAtomic(paths.wpRawFile, wpPayload);
+
+    const checkpointPayload = {
+        updatedAt: new Date().toISOString(),
+        totalMapped: Object.keys(legacyToWpMap).length,
+        map: legacyToWpMap,
+    };
+    writeJsonAtomic(SHARED_FILES.NEWS_CHECKPOINT, checkpointPayload);
+
+    if (logger) {
+        logger.success(
+            `Đã tải ${posts.length} bài viết từ WordPress (khớp ${Object.keys(legacyToWpMap).length} legacyId, ${unmappedCount} bài chưa gắn legacyId) (${formatDuration(Date.now() - startTime)})`
+        );
+    }
+
+    return {
+        wpPayload,
+        legacyToWpMap,
+    };
 }
 
 module.exports = {
-    runStep2FetchWp,
+    step02FetchWp,
 };

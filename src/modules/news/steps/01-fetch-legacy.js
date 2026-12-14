@@ -1,27 +1,51 @@
-const { getModulePaths, LEGACY_PAGE_ROWS } = require('../../../config/env');
-const { fetchLegacyNews } = require('../news-client');
+const {
+    LEGACY_ENDPOINTS,
+    LEGACY_PAGE_ROWS,
+    getModulePaths,
+} = require('../../../config/env');
 const { writeJsonAtomic, formatDuration } = require('../../../core/transform');
+const { fetchLegacyPaginatedRows } = require('../../../services/legacy-http');
 
-const PATHS = getModulePaths('news');
+async function step01FetchLegacy(opts = {}, logger = null) {
+    const startTime = Date.now();
+    const paths = getModulePaths('news');
 
-async function runStep1FetchLegacy({ logger, onlyId = '', limit = 0 } = {}) {
-    const startedAt = Date.now();
-    logger.step(1, 'Tải danh sách tin tức / bài viết từ website cũ -> legacy-news.json');
+    if (logger) {
+        logger.step(1, 'Tải danh sách tin tức từ hệ thống cũ (/post/getNews)');
+        logger.dim(`Endpoint: ${LEGACY_ENDPOINTS.GET_NEWS}`);
+    }
 
-    const rows = await fetchLegacyNews({
+    const rows = await fetchLegacyPaginatedRows(LEGACY_ENDPOINTS.GET_NEWS, {
         rowsPerPage: LEGACY_PAGE_ROWS,
-        onlyId,
-        limit,
+        delayMs: 250,
+        onlyId: opts.onlyId || '',
+        limit: opts.limit || 0,
         logger,
+        labelPrefix: 'FetchLegacyNews',
     });
 
-    writeJsonAtomic(PATHS.legacyRawFile, rows);
-    logger.success(
-        `Bước 1 hoàn tất: Đã lưu ${rows.length} bài viết vào ${PATHS.legacyRawFile} (${formatDuration(Date.now() - startedAt)})`
-    );
-    return rows;
+    if (opts.onlyId && rows.length === 0) {
+        throw new Error(`Không tìm thấy bài viết có ID=${opts.onlyId} trên hệ thống cũ.`);
+    }
+
+    const payload = {
+        fetchedAt: new Date().toISOString(),
+        endpoint: LEGACY_ENDPOINTS.GET_NEWS,
+        total: rows.length,
+        items: rows,
+    };
+
+    writeJsonAtomic(paths.legacyRawFile, payload);
+
+    if (logger) {
+        logger.success(
+            `Đã tải ${rows.length} bài viết từ web cũ -> lưu tại data/news/legacy-news.json (${formatDuration(Date.now() - startTime)})`
+        );
+    }
+
+    return payload;
 }
 
 module.exports = {
-    runStep1FetchLegacy,
+    step01FetchLegacy,
 };
