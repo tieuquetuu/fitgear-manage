@@ -1,6 +1,6 @@
 # fitgear-manage
 
-Bộ công cụ CLI quản lý & đồng bộ dữ liệu đa module cho **FitgearShop** (`fitgearshop.vn` -> WordPress / WooGraphQL).
+Bộ công cụ CLI quản lý & đồng bộ dữ liệu đa module cho **FitgearShop** (`fitgearshop.vn` & dữ liệu kho Tuki -> WordPress / WooGraphQL).
 
 ## 1. Yêu cầu hệ thống & Cài đặt
 
@@ -37,6 +37,11 @@ LEGACY_PRODUCT_BRANDS_ENDPOINT=/category/getBrandTypeRoot
 LEGACY_NEW_CATEGORIES_ENDPOINT=/category/getNewsTypeRoot
 LEGACY_NEWS_ENDPOINT=/post/getNews
 
+# Dữ liệu kho Tuki (Google Sheets / Excel)
+TUKI_SHEET_ID=your_google_sheet_id
+TUKI_SHEET_NAME=TONGHOP
+TUKI_SHEET_FILE=
+
 # Tùy chọn Pipeline
 LEGACY_PAGE_ROWS=1000
 WP_PAGE_SIZE=100
@@ -64,6 +69,7 @@ fitgear-manage/
 │   ├── products-checkpoint.json
 │   ├── newCategories-checkpoint.json
 │   ├── news-checkpoint.json
+│   ├── tukiItems-checkpoint.json
 │   └── media-checkpoint.json
 ├── data/                                 # Dữ liệu JSON trung gian & checkpoint chi tiết theo từng module
 │   ├── products/
@@ -80,10 +86,16 @@ fitgear-manage/
 │   │   ├── wp-newCategories.json
 │   │   ├── newCategories-diff.json
 │   │   └── push-checkpoint.json
-│   └── news/
-│       ├── legacy-news.json
-│       ├── wp-news.json
-│       ├── news-diff.json
+│   ├── news/
+│   │   ├── legacy-news.json
+│   │   ├── wp-news.json
+│   │   ├── news-diff.json
+│   │   └── push-checkpoint.json
+│   └── tukiItems/
+│       ├── sheet-tukiItems.json
+│       ├── transformed-tukiItems.json
+│       ├── wp-tukiItems.json
+│       ├── tukiItems-diff.json
 │       └── push-checkpoint.json
 ├── logs/                                 # Log chi tiết có màu theo từng module & logs/errors.log chung
 └── src/
@@ -102,7 +114,23 @@ fitgear-manage/
         │       ├── 04-diff.js
         │       └── 05-push-wp.js
         ├── productBrands/                # Đồng bộ thương hiệu sản phẩm (4 bước)
+        │   ├── index.js
+        │   ├── product-brand-client.js
+        │   ├── product-brand-mapper.js
+        │   └── steps/
+        │       ├── 01-fetch-legacy.js
+        │       ├── 02-fetch-wp.js
+        │       ├── 03-diff.js
+        │       └── 04-push-wp.js
         ├── productCategories/            # Đồng bộ danh mục sản phẩm (4 bước)
+        │   ├── index.js
+        │   ├── product-category-client.js
+        │   ├── product-category-mapper.js
+        │   └── steps/
+        │       ├── 01-fetch-legacy.js
+        │       ├── 02-fetch-wp.js
+        │       ├── 03-diff.js
+        │       └── 04-push-wp.js
         ├── newCategories/                # Đồng bộ danh mục tin tức (4 bước: fetch -> wp -> diff -> push)
         │   ├── index.js
         │   ├── new-category-client.js
@@ -112,15 +140,25 @@ fitgear-manage/
         │       ├── 02-fetch-wp.js
         │       ├── 03-diff.js
         │       └── 04-push-wp.js
-        └── news/                         # Đồng bộ bài viết / tin tức (4 bước: fetch -> wp -> diff -> push)
+        ├── news/                         # Đồng bộ bài viết / tin tức (4 bước: fetch -> wp -> diff -> push)
+        │   ├── index.js
+        │   ├── news-client.js
+        │   ├── news-mapper.js
+        │   └── steps/
+        │       ├── 01-fetch-legacy.js
+        │       ├── 02-fetch-wp.js
+        │       ├── 03-diff.js
+        │       └── 04-push-wp.js
+        └── tukiItems/                    # Đồng bộ dữ liệu kho Tuki (5 bước: fetch -> transform -> wp -> diff -> push)
             ├── index.js
-            ├── news-client.js
-            ├── news-mapper.js
+            ├── tuki-client.js
+            ├── tuki-mapper.js
             └── steps/
-                ├── 01-fetch-legacy.js
-                ├── 02-fetch-wp.js
-                ├── 03-diff.js
-                └── 04-push-wp.js
+                ├── 01-fetch-sheet.js
+                ├── 02-transform.js
+                ├── 03-fetch-wp.js
+                ├── 04-diff.js
+                └── 05-push-wp.js
 ```
 
 ## 3. Quy tắc đồng bộ dữ liệu
@@ -134,6 +172,7 @@ Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa n
 3. `products` (Sản phẩm & biến thể)
 4. `newCategories` (Danh mục tin tức)
 5. `news` (Tin tức / bài viết)
+6. `tukiItems` (Dữ liệu kho & kênh bán Tuki)
 
 ### Chuẩn hóa riêng cho `productCategories`
 
@@ -193,6 +232,17 @@ Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa n
   * So sánh 2 nhóm tiêu chí: **Cấu trúc & Metadata** (`status`, `date` theo `YYYY-MM-DD`, `categories`, `tags`, `excerpt`, trạng thái thiếu `featuredImage`, và 16 trường con trong `fitgearLegacyNewMeta`) và **Nội dung biên tập** (`title`, `content` đã chuẩn hóa HTML).
   * Nếu bài viết chỉ khác `title` hoặc `content` (cấu trúc và metadata giống hệt), hệ thống phân loại vào `skipped` để bảo vệ phần chỉnh sửa thủ công của biên tập viên trên CMS (chỉ ghi đè khi chạy kèm `--force`).
 
+### Chuẩn hóa & Đối chiếu riêng cho `tukiItems` (Pipeline 5 bước)
+
+* **Nạp dữ liệu nguồn (`01-fetch-sheet.js`, `tuki-client.js`):** Hỗ trợ đọc trực tiếp từ Google Sheets thông qua `TUKI_SHEET_ID` (tên sheet mặc định `TONGHOP` cấu hình qua `TUKI_SHEET_NAME`) hoặc đọc từ file bảng tính cục bộ (`TUKI_SHEET_FILE`), lưu dữ liệu thô ra `data/tukiItems/sheet-tukiItems.json`.
+* **Chuẩn hóa & Phân loại mã hàng (`02-transform.js`, `tuki-mapper.js`):**
+  * Chuyển đổi các cột dữ liệu tồn kho và thông tin bán hàng đa kênh thành 3 nhóm metadata chuẩn trên WordPress CMS: `info`, `shopee1` và `tiktok`.
+  * **Nhận diện hàng trưng bày (`isDemoCode`):** Tự động gắn cờ `isDemoCode` cho các mã sản phẩm bắt đầu bằng tiền tố `DM` hoặc `FG`.
+* **Truy vấn & Đối chiếu dữ liệu (`03-fetch-wp.js`, `04-diff.js`):** Truy vấn danh sách `tukiItems` hiện có trên WordPress qua WPGraphQL và đối chiếu chi tiết từng trường trong 3 nhóm `info`, `shopee1`, `tiktok` để phân loại thành `toCreate`, `toUpdate` hoặc `skipped`.
+* **Bảo toàn liên kết & Checkpoint an toàn (`05-push-wp.js`):**
+  * **Bảo toàn `link`:** Khi cập nhật bản ghi đã tồn tại, hệ thống giữ nguyên giá trị liên kết (`link`) đã cấu hình trên WordPress và chỉ ghi đè khi chạy kèm cờ `--force`.
+  * **Resume & Checkpoint:** Lưu trạng thái đẩy từng bản ghi vào `data/tukiItems/push-checkpoint.json` và `checkpoints/tukiItems-checkpoint.json` để hỗ trợ tiếp tục chạy an toàn khi bị gián đoạn (dùng `--reset-push` để đẩy lại từ đầu).
+
 ## 4. Cách sử dụng CLI
 
 ### Lệnh cơ bản
@@ -227,6 +277,12 @@ node index.js news --id=17927 --dry-run --debug-payload
 node index.js news --limit=20 --dry-run
 node index.js news
 
+# Chạy module dữ liệu kho Tuki (5 bước: fetch -> transform -> wp -> diff -> push)
+node index.js tukiItems --dry-run
+node index.js tukiItems --id=<ma_tuki> --dry-run --debug-payload
+node index.js tukiItems --force
+node index.js tukiItems
+
 # Chạy toàn bộ hệ thống theo thứ tự phụ thuộc
 node index.js all --dry-run
 node index.js all
@@ -236,13 +292,13 @@ node index.js all
 
 | Tham số | Mô tả |
 | :--- | :--- |
-| `--step=<tên_bước>` | Chạy riêng 1 bước (`all`, `legacy` *[products]*, `fetch`, `variations` *[products]*, `wp`, `diff`, `push`) |
+| `--step=<tên_bước>` | Chạy riêng 1 bước (`all`, `legacy` *[products]*, `fetch`, `variations` *[products]*, `transform` *[tukiItems]*, `wp`, `diff`, `push`) |
 | `--dry-run` | Mô phỏng bước `push`, xuất file diff/checkpoint nhưng không ghi lên WordPress |
 | `--mode=create\|update` | Chỉ đẩy nhóm tạo mới hoặc cập nhật ở bước `push` |
-| `--id=<legacyId>` | Chỉ xử lý 1 mã ID cụ thể từ website cũ |
+| `--id=<id>` | Chỉ xử lý 1 mã ID cụ thể từ website cũ hoặc mã hàng Tuki |
 | `--limit=<số>` | Giới hạn số lượng bản ghi xử lý |
 | `--concurrency=<số>` | Số luồng song song khi lấy biến thể sản phẩm (mặc định: `10`) |
-| `--force` | Ép cập nhật lại toàn bộ trường (kể cả `name`/`title`, `description`/`content`, `image`/`images`, `attributes`) và bỏ qua `push-checkpoint` |
+| `--force` | Ép cập nhật lại toàn bộ trường (kể cả `name`/`title`, `description`/`content`, `image`/`images`, `attributes`, `link`) và bỏ qua `push-checkpoint` |
 | `--reset` | Xóa toàn bộ cache/checkpoint của module hiện tại và chạy lại từ đầu |
 | `--reset-variations` | *(products)* Bỏ qua `variations-checkpoint.json`, tải lại biến thể từ web cũ |
 | `--reset-push` | Bỏ qua `push-checkpoint.json` ở bước `push` |
@@ -264,4 +320,6 @@ npm run sync:newCategories:dry
 npm run sync:newCategories
 npm run sync:news:dry
 npm run sync:news
+npm run sync:tukiItems:dry
+npm run sync:tukiItems
 ```
