@@ -1,7 +1,7 @@
 {
   "name": "fitgear-manage",
   "version": "1.0.0",
-  "description": "Modular management & synchronization CLI for FitgearShop (products, productCategories, productBrands, news, newCategories)",
+  "description": "Modular management & synchronization CLI for FitgearShop (products, productCategories, productBrands, news, newCategories, tukiItems)",
   "type": "commonjs",
   "main": "index.js",
   "scripts": {
@@ -18,7 +18,12 @@
     "sync:news": "node index.js news",
     "sync:news:dry": "node index.js news --dry-run",
     "sync:newCategories": "node index.js newCategories",
-    "sync:newCategories:dry": "node index.js newCategories --dry-run"
+    "sync:newCategories:dry": "node index.js newCategories --dry-run",
+    "sync:tukiItems": "node index.js tukiItems",
+    "sync:tukiItems:dry": "node index.js tukiItems --dry-run"
+  },
+  "dependencies": {
+    "xlsx": "^0.18.5"
   },
   "engines": {
     "node": ">=26.0.0"

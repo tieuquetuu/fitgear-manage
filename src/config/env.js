@@ -46,6 +46,7 @@ const AVAILABLE_MODULES = [
     'products',
     'newCategories',
     'news',
+    'tukiItems',
 ];
 
 const MODULE_ALIASES = {
@@ -62,6 +63,11 @@ const MODULE_ALIASES = {
     'new-categories': 'newCategories',
     newscategories: 'newCategories',
     'news-categories': 'newCategories',
+    tukiitems: 'tukiItems',
+    'tuki-items': 'tukiItems',
+    tukiitem: 'tukiItems',
+    'tuki-item': 'tukiItems',
+    tuki: 'tukiItems',
     all: 'all',
 };
 
@@ -94,6 +100,7 @@ function resolveEndpointUrl(rawVal, defaultPath = '') {
 }
 
 const PRODUCT_PATHS = getModulePaths('products');
+const TUKI_ITEM_PATHS = getModulePaths('tukiItems');
 
 module.exports = {
     ROOT_DIR,
@@ -153,6 +160,11 @@ module.exports = {
     COOKIE_CACHE_FILE: path.join(CACHE_DIR, 'legacy-session-cookies.json'),
     LEGACY_ROOT_COOKIE_FILE: path.join(ROOT_DIR, 'fitgearshop-session-cookies.json'),
 
+    // Google Sheets / Excel Tuki source
+    TUKI_SHEET_ID: (process.env.TUKI_SHEET_ID || '').trim(),
+    TUKI_SHEET_NAME: (process.env.TUKI_SHEET_NAME || 'TONGHOP').trim(),
+    TUKI_SHEET_FILE: (process.env.TUKI_SHEET_FILE || '').trim(),
+
     // WordPress / WooGraphQL
     WP_GRAPHQL_URL,
     WP_BASE_URL,
@@ -169,6 +181,7 @@ module.exports = {
         PRODUCTS_CHECKPOINT: path.join(CHECKPOINTS_DIR, 'products-checkpoint.json'),
         NEWS_CHECKPOINT: path.join(CHECKPOINTS_DIR, 'news-checkpoint.json'),
         NEW_CATEGORIES_CHECKPOINT: path.join(CHECKPOINTS_DIR, 'newCategories-checkpoint.json'),
+        TUKI_ITEMS_CHECKPOINT: path.join(CHECKPOINTS_DIR, 'tukiItems-checkpoint.json'),
     },
 
     // Product-specific intermediate files
@@ -180,6 +193,16 @@ module.exports = {
         VARIATIONS_CHECKPOINT: path.join(PRODUCT_PATHS.dataDir, 'variations-checkpoint.json'),
         PUSH_CHECKPOINT: PRODUCT_PATHS.pushCheckpointFile,
         PRODUCTS_CHECKPOINT: PRODUCT_PATHS.checkpointFile,
+    },
+
+    // TukiItem-specific intermediate files
+    TUKI_ITEM_FILES: {
+        RAW_SHEET: path.join(TUKI_ITEM_PATHS.dataDir, 'tonghop-raw.json'),
+        TRANSFORMED_ITEMS: path.join(TUKI_ITEM_PATHS.dataDir, 'tuki-items-transformed.json'),
+        WP_TUKI_ITEMS: TUKI_ITEM_PATHS.wpRawFile,
+        TUKI_ITEMS_DIFF: TUKI_ITEM_PATHS.diffFile,
+        PUSH_CHECKPOINT: TUKI_ITEM_PATHS.pushCheckpointFile,
+        TUKI_ITEMS_CHECKPOINT: TUKI_ITEM_PATHS.checkpointFile,
     },
 
     // Limits & concurrency

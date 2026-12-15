@@ -1,10 +1,15 @@
 const { parseCliArgs, printHelp } = require('./src/core/cli');
-const { LEGACY_ENDPOINTS } = require('./src/config/env');
+const {
+    LEGACY_ENDPOINTS,
+    TUKI_SHEET_ID,
+    TUKI_SHEET_FILE,
+} = require('./src/config/env');
 const { runProductsModule } = require('./src/modules/products');
 const { runProductCategoriesModule } = require('./src/modules/productCategories');
 const { runProductBrandsModule } = require('./src/modules/productBrands');
 const { runNewsModule } = require('./src/modules/news');
 const { runNewCategoriesModule } = require('./src/modules/newCategories');
+const { runTukiItemsModule } = require('./src/modules/tukiItems');
 
 const MODULE_RUNNERS = {
     products: runProductsModule,
@@ -12,6 +17,7 @@ const MODULE_RUNNERS = {
     productBrands: runProductBrandsModule,
     news: runNewsModule,
     newCategories: runNewCategoriesModule,
+    tukiItems: runTukiItemsModule,
 };
 
 const ALL_EXECUTION_ORDER = [
@@ -20,6 +26,11 @@ const ALL_EXECUTION_ORDER = [
     { name: 'products', endpointKey: 'GET_PRODUCT' },
     { name: 'newCategories', endpointKey: 'GET_NEW_CATEGORIES' },
     { name: 'news', endpointKey: 'GET_NEWS' },
+    {
+        name: 'tukiItems',
+        isConfigured: () => Boolean(TUKI_SHEET_ID || TUKI_SHEET_FILE),
+        missingConfigHint: 'TUKI_SHEET_ID hoặc TUKI_SHEET_FILE',
+    },
 ];
 
 async function main() {
@@ -32,9 +43,14 @@ async function main() {
 
     if (opts.moduleName === 'all') {
         for (const item of ALL_EXECUTION_ORDER) {
-            if (!LEGACY_ENDPOINTS[item.endpointKey]) {
+            const canRun = typeof item.isConfigured === 'function'
+                ? item.isConfigured()
+                : Boolean(LEGACY_ENDPOINTS[item.endpointKey]);
+
+            if (!canRun) {
+                const hint = item.missingConfigHint || item.endpointKey;
                 console.log(
-                    `\x1b[33m[SKIP MODULE]\x1b[0m Bỏ qua "${item.name}" do chưa cấu hình ${item.endpointKey} trong .env`
+                    `\x1b[33m[SKIP MODULE]\x1b[0m Bỏ qua "${item.name}" do chưa cấu hình ${hint} trong .env`
                 );
                 continue;
             }

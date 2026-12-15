@@ -17,18 +17,20 @@ Các module hỗ trợ:
   productBrands       Đồng bộ thương hiệu sản phẩm (4 bước: fetch -> wp -> diff -> push)
   newCategories       Đồng bộ danh mục tin tức (4 bước: fetch -> wp -> diff -> push)
   news                Đồng bộ bài viết / tin tức (4 bước: fetch -> wp -> diff -> push)
+  tukiItems           Đồng bộ mã hàng kho Tuki từ sheet TONGHOP (fetch -> transform -> push)
   all                 Chạy lần lượt tất cả module theo thứ tự phụ thuộc
 
 Tùy chọn chung:
   --step=<tên_bước>   Chạy riêng 1 bước:
                         - Với products: all | fetch | variations | wp | diff | push
+                        - Với tukiItems: all | fetch | transform | wp | diff | push
                         - Với các module khác: all | fetch | wp | diff | push
   --dry-run           Mô phỏng bước push, không ghi dữ liệu lên WordPress
   --mode=create|update Chỉ đẩy nhóm tạo mới hoặc cập nhật ở bước push
-  --id=<legacyId>     Chỉ xử lý 1 mã ID cụ thể từ web cũ
+  --id=<mã_id>        Chỉ xử lý 1 bản ghi cụ thể (legacyId hoặc ma_hang với tukiItems)
   --limit=<số>        Giới hạn số lượng bản ghi xử lý
   --concurrency=<số>  Số luồng song song lấy biến thể products (mặc định: ${VARIATION_CONCURRENCY})
-  --force             Ép cập nhật lại bản ghi dù dữ liệu diff không thay đổi
+  --force             Ép cập nhật lại bản ghi dù dữ liệu không thay đổi
   --reset             Xóa checkpoint của module hiện tại và chạy lại từ đầu
   --reset-variations  (products) Bỏ qua cache variations-checkpoint.json, tải lại biến thể mới
   --reset-push        Bỏ qua cache push-checkpoint.json ở bước push
@@ -43,6 +45,8 @@ Ví dụ:
   node index.js productCategories --dry-run
   node index.js productBrands
   node index.js news --limit=10 --dry-run
+  node index.js tukiItems --dry-run
+  node index.js tukiItems --id=STAX000001 --debug-payload
   node index.js all --dry-run
 `);
 }
