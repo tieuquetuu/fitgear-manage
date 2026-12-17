@@ -1,13 +1,16 @@
 # fitgear-manage
 
-Bộ công cụ CLI quản lý & đồng bộ dữ liệu đa module cho **FitgearShop** (`fitgearshop.vn` & dữ liệu kho Tuki -> WordPress / WooGraphQL).
+Bộ công cụ CLI quản lý, đồng bộ và đối soát dữ liệu đa module cho **FitgearShop** (`fitgearshop.vn` & dữ liệu kho Tuki -> WordPress / WooGraphQL).
+
+---
 
 ## 1. Yêu cầu hệ thống & Cài đặt
 
 * **Node.js:** `>= 26.0.0` (đã cấu hình sẵn tệp `.nvmrc` với phiên bản `26`)
-* Sao chép file cấu hình mẫu và điền thông tin kết nối:
+* Cài đặt dependencies (nếu có) và sao chép file cấu hình mẫu:
 
 ```bash
+npm install
 cp .env.example .env
 ```
 
@@ -52,6 +55,8 @@ MAX_RETRY_ATTEMPTS=3
 RETRY_BASE_DELAY_MS=2000
 ```
 
+---
+
 ## 2. Cấu trúc thư mục
 
 ```text
@@ -71,7 +76,7 @@ fitgear-manage/
 │   ├── news-checkpoint.json
 │   ├── tukiItems-checkpoint.json
 │   └── media-checkpoint.json
-├── data/                                 # Dữ liệu JSON trung gian & checkpoint chi tiết theo từng module
+├── data/                                 # Dữ liệu JSON trung gian, báo cáo & checkpoint chi tiết theo từng module
 │   ├── products/
 │   │   ├── legacy-products.json
 │   │   ├── legacy-products-enriched.json
@@ -91,19 +96,21 @@ fitgear-manage/
 │   │   ├── wp-news.json
 │   │   ├── news-diff.json
 │   │   └── push-checkpoint.json
-│   └── tukiItems/
-│       ├── sheet-tukiItems.json
-│       ├── transformed-tukiItems.json
-│       ├── wp-tukiItems.json
-│       ├── tukiItems-diff.json
-│       └── push-checkpoint.json
+│   ├── tukiItems/
+│   │   ├── sheet-tukiItems.json
+│   │   ├── transformed-tukiItems.json
+│   │   ├── wp-tukiItems.json
+│   │   ├── tukiItems-diff.json
+│   │   └── push-checkpoint.json
+│   └── tukiReconcile/
+│       └── ...                           # Báo cáo đối soát JSON / XLSX
 ├── logs/                                 # Log chi tiết có màu theo từng module & logs/errors.log chung
 └── src/
     ├── config/env.js                     # Nạp .env, alias module & quản lý đường dẫn
     ├── core/                             # cli.js, logger.js, retry.js, transform.js
     ├── services/                         # legacy-http.js, wp-graphql.js, media-sync.js
     └── modules/
-        ├── products/                     # Đồng bộ sản phẩm (5 bước: fetch -> variations -> wp -> diff -> push)
+        ├── products/                     # Đồng bộ sản phẩm (5 bước: legacy -> variations -> wp -> diff -> push)
         │   ├── index.js
         │   ├── product-client.js
         │   ├── product-mapper.js
@@ -131,7 +138,7 @@ fitgear-manage/
         │       ├── 02-fetch-wp.js
         │       ├── 03-diff.js
         │       └── 04-push-wp.js
-        ├── newCategories/                # Đồng bộ danh mục tin tức (4 bước: fetch -> wp -> diff -> push)
+        ├── newCategories/                # Đồng bộ danh mục tin tức (4 bước)
         │   ├── index.js
         │   ├── new-category-client.js
         │   ├── new-category-mapper.js
@@ -140,7 +147,7 @@ fitgear-manage/
         │       ├── 02-fetch-wp.js
         │       ├── 03-diff.js
         │       └── 04-push-wp.js
-        ├── news/                         # Đồng bộ bài viết / tin tức (4 bước: fetch -> wp -> diff -> push)
+        ├── news/                         # Đồng bộ bài viết / tin tức (4 bước)
         │   ├── index.js
         │   ├── news-client.js
         │   ├── news-mapper.js
@@ -149,23 +156,33 @@ fitgear-manage/
         │       ├── 02-fetch-wp.js
         │       ├── 03-diff.js
         │       └── 04-push-wp.js
-        └── tukiItems/                    # Đồng bộ dữ liệu kho Tuki (5 bước: fetch -> transform -> wp -> diff -> push)
+        ├── tukiItems/                    # Đồng bộ dữ liệu kho Tuki (5 bước)
+        │   ├── index.js
+        │   ├── tuki-client.js
+        │   ├── tuki-mapper.js
+        │   └── steps/
+        │       ├── 01-fetch-sheet.js
+        │       ├── 02-transform.js
+        │       ├── 03-fetch-wp.js
+        │       ├── 04-diff.js
+        │       └── 05-push-wp.js
+        └── tukiReconcile/                # Đối soát mã hàng Tuki & tìm biến thể (4 bước)
             ├── index.js
-            ├── tuki-client.js
-            ├── tuki-mapper.js
+            ├── variant-matcher.js
             └── steps/
-                ├── 01-fetch-sheet.js
-                ├── 02-transform.js
-                ├── 03-fetch-wp.js
-                ├── 04-diff.js
-                └── 05-push-wp.js
+                ├── 01-load-local.js
+                ├── 02-match-variations.js
+                ├── 03-reconcile-stock.js
+                └── 04-report-export.js
 ```
 
-## 3. Quy tắc đồng bộ dữ liệu
+---
+
+## 3. Quy tắc đồng bộ & đối soát dữ liệu
 
 ### Thứ tự chạy toàn bộ (`node index.js all`)
 
-Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa ngoại:
+Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa ngoại *(không bao gồm `tukiReconcile` vì đây là module đối soát độc lập trên dữ liệu cục bộ)*:
 
 1. `productCategories` (Danh mục sản phẩm)
 2. `productBrands` (Thương hiệu sản phẩm)
@@ -174,74 +191,77 @@ Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa n
 5. `news` (Tin tức / bài viết)
 6. `tukiItems` (Dữ liệu kho & kênh bán Tuki)
 
-### Chuẩn hóa riêng cho `productCategories`
+---
+
+### 3.1. `productCategories` (Pipeline 4 bước)
 
 * **Duyệt cây phân cấp (Pre-order Traversal):** Tự động bỏ qua nút gốc ảo (`id: 0`, `"Danh mục gốc"`), làm phẳng cây theo thứ tự **danh mục cha trước — danh mục con sau** và ánh xạ động `parentId` ngay trong 1 lần chạy.
-* **Khớp định danh & tránh trùng slug:** Ưu tiên khớp theo `fitgearLegacyProductCategoryMeta.info.id`; tự động làm sạch ký tự khoảng trắng không ngắt (`\u00a0`) và không truyền `slug` khi tạo mới để WordPress tự sinh slug chuẩn cho các danh mục cha/con trùng `_key`.
-* **Chuẩn hóa URL hình ảnh (`/files/category/`):** Tự động chuyển đổi tên tệp tương đối của `_image`, `_ads`, `_icon`, `_icon2` thành URL đầy đủ `https://fitgearshop.vn/files/category/<file>` và sideload `_image` vào Media Library (`thumbnail_id`) thông qua `ProductCategoryImageInput`.
+* **Khớp định danh & tránh trùng slug:** Ưu tiên khớp theo `fitgearLegacyProductCategoryMeta.info.id`; tự động làm sạch ký tự khoảng trắng không ngắt (`\u00a0`) và không truyền `slug` khi tạo mới để WordPress tự sinh slug chuẩn.
+* **Chuẩn hóa URL hình ảnh (`/files/category/`):** Chuyển đổi tên tệp tương đối của `_image`, `_ads`, `_icon`, `_icon2` thành URL đầy đủ `https://fitgearshop.vn/files/category/<file>` và sideload `_image` vào Media Library (`thumbnail_id`) qua `ProductCategoryImageInput`.
 * **Bảo toàn dữ liệu & trạng thái nhị phân:** Quy đổi `published`, `isSale`, `home` về `"0"` / `"1"`; không ghi đè `slug` hay tải lại ảnh đại diện nếu danh mục trên CMS đã có `thumbnail_id`.
 
-### Chuẩn hóa riêng cho `productBrands`
+### 3.2. `productBrands` (Pipeline 4 bước)
 
 * **Khớp định danh:** Ưu tiên khớp theo `fitgearLegacyProductBrandMeta.info.id` (ID trên web cũ), dự phòng theo `slug`.
-* **Dữ liệu nguyên bản & tối ưu payload:** Giữ nguyên toàn bộ dữ liệu gốc từ website cũ trong `fitgearLegacyProductBrandMeta` (`info` và `google`). Khi tạo mới chỉ truyền `name`, `image: { src }` và `fitgearLegacyProductBrandMeta` (không truyền `slug` để WordPress tự sinh slug chuẩn).
-* **Chuẩn hóa trạng thái nhị phân:** Hai trường `info.published` và `info.isSale` được quy đổi đồng nhất 2 chiều về `"0"` / `"1"` khớp với cấu hình ACF Radio trên WordPress.
-* **Bảo toàn `slug` và ảnh đại diện (`thumbnail_id`):** Không ghi đè `slug` khi cập nhật; chỉ gửi `image: { src }` để WordPress tải ảnh về Media Library (chống trùng lặp qua `_fitgear_source_url`) khi thương hiệu trên CMS chưa gắn ảnh đại diện (`thumbnail_id`).
+* **Dữ liệu nguyên bản & tối ưu payload:** Giữ nguyên dữ liệu gốc từ website cũ trong `fitgearLegacyProductBrandMeta` (`info` và `google`). Khi tạo mới chỉ truyền `name`, `image: { src }` và `fitgearLegacyProductBrandMeta`.
+* **Chuẩn hóa trạng thái nhị phân:** `info.published` và `info.isSale` được quy đổi đồng nhất 2 chiều về `"0"` / `"1"` khớp ACF Radio trên WordPress.
+* **Bảo toàn `slug` và ảnh đại diện (`thumbnail_id`):** Không ghi đè `slug` khi cập nhật; chỉ gửi `image: { src }` khi thương hiệu trên CMS chưa có `thumbnail_id`.
 
-### Chuẩn hóa & Đối chiếu riêng cho `products` (Pipeline 5 bước)
+### 3.3. `products` (Pipeline 5 bước)
 
-* **Tải biến thể song song (`02-enrich-variations.js`):** Tải đồng thời `sizes`, `colors` và `files` theo từng màu từ web cũ theo `VARIATION_CONCURRENCY` (mặc định `10`), tự động lưu cache vào `data/products/variations-checkpoint.json`.
-* **Chiến lược truy vấn WP thông minh (`03-fetch-wp.js`):**
-  * Khi truyền `--id=<legacyId>`: truy vấn đơn lẻ qua `product(id, idType: LEGACY_PRODUCT_ID)` (`single-legacy-id`).
-  * Khi số lượng sản phẩm <= 200: truy vấn theo lô qua `where: { fitgearLegacyProductMeta: { id: [...] } }` (`batch-where-legacy-ids`).
-  * Khi chạy toàn bộ > 200 sản phẩm: phân trang toàn bộ (`full-pagination`).
+* **Tải biến thể song song & quản lý cache an toàn (`02-enrich-variations.js`):**
+  * Tải đồng thời `sizes`, `colors` và `files` theo từng màu từ web cũ theo `VARIATION_CONCURRENCY` (mặc định `10`), lưu cache tại `data/products/variations-checkpoint.json`.
+  * **Mặc định dùng cache** để tăng tốc khi chạy test lặp lại Bước 3/4/5. Khi cần tải biến thể mới nhất từ website cũ, truyền cờ `--reset-variations`.
+  * Khi dùng `--reset-variations` kèm `--id=` hoặc `--limit=`, hệ thống chỉ xóa và tải lại đúng các mã mục tiêu (`reset-partial`), **giữ nguyên toàn bộ cache các sản phẩm khác**.
+  * Vẫn áp dụng fallback giá (`regularPrice`/`salePrice` từ size/màu mặc định) khi hit cache và gắn cờ `_variationFetchFailed: true` nếu tải lỗi (không ghi mảng rỗng vào cache).
+* **Chiến lược truy vấn WordPress tối ưu (`03-fetch-wp.js`, `product-client.js`):**
+  * Hỗ trợ 2 chế độ tải qua `fetchMode`:
+    * **`light` (mặc định):** Chỉ lấy các trường cần thiết (`id`, `databaseId`, `name`, `slug`, `featured`, `catalogVisibility`, `regularPrice`, `salePrice`, `stockStatus`, `productCategories`, `productBrands`, `info` 13 trường, `description` 8 trường trừ `content`/`contentKt`, `sizes` 10 trường, `colors` 11 trường kèm `files` 5 trường).
+    * **`full` (`--force`):** Tải đầy đủ cả `description` HTML, `attributes`, `image`, `galleryImages`, `content`, `contentKt` và `google`.
+  * **Luồng truy vấn:**
+    * Có `--id=<legacyId>` → truy vấn đơn lẻ qua `product(id, idType: LEGACY_PRODUCT_ID)`.
+    * Có danh sách `legacyIds` từ Bước 2 → **luôn lọc theo lô** bằng `where: { fitgearLegacyProductMeta: { id: [...] } }` với tối đa **100 ID/batch**, có phân trang `pageInfo` và **tự chia đôi batch (adaptive split)** `100 → 50 → 25 → ... → 1 → fallback LEGACY_PRODUCT_ID` khi PHP-FPM quá tải (`502/503/504`/timeout).
+    * Không có dữ liệu Bước 2 → fallback `full-pagination` bằng fragment nhẹ kèm cảnh báo.
 * **Quy tắc map giá, ảnh, thông số & taxonomy (`product-mapper.js`):**
-  * **Giá bán (`regularPrice` & `salePrice`):** Parse độc lập giá hiện tại trên WooCommerce (hỗ trợ cả raw number và chuỗi định dạng tiền tệ); tự động lược bỏ hoặc gửi `salePrice: null` nếu `salePrice >= regularPrice` hoặc `<= 0` trong khi vẫn bảo toàn `info.priceSale` gốc từ Legacy.
-  * **Trích xuất ảnh ưu tiên đa tầng:** Ưu tiên ảnh từ `colors[].files` -> `standaloneFiles` -> `sizes[].thumbnailSrc` -> fallback `info.thumbnailSrc` (tự động loại bỏ ảnh mặc định `logo.png`).
-  * **Bóc tách thông số kỹ thuật:** Tự động parse thẻ `<table>` trong `description.contentKt` thành `attributes` của WooCommerce.
-  * **Ánh xạ Taxonomy:** Đọc ID danh mục (`categories: [Int]`) và thương hiệu (`brands: [Int]`) từ `productCategories-checkpoint.json` / `productBrands-checkpoint.json` (tự động fallback truy vấn trực tiếp WPGraphQL nếu thiếu file checkpoint).
-* **Đối chiếu & bảo toàn nội dung biên tập (`04-diff.js`):**
-  * Theo dõi đồng thời các trường WooCommerce (`regularPrice`, `salePrice`, `stockStatus`, `catalogVisibility`, `featured`, `categories`, `brands`) và toàn bộ metadata trong `fitgearLegacyProductMeta` (`info`, `description`, `google`, `sizes`, `colors`).
-  * **Không ghi đè nội dung biên tập khi cập nhật thường:** Nếu sản phẩm chỉ khác `name`, `description.content` hoặc `description.contentKt`, hệ thống xếp vào nhóm `skipped` (`hasHtmlDiffOnly: true`) kèm `firstDiffIndex`, `oldSnippet`, `newSnippet` trong `products-diff.json` và chỉ ghi đè khi truyền cờ `--force`.
-* **Chống tạo trùng & Resume (`05-push-wp.js`):**
-  * Pre-check lại danh sách `toCreate` trên WordPress trước khi gọi `createProduct`, tự động chuyển sang `updateProduct` (truyền `id` dạng `Int` `databaseId`) nếu ID đã tồn tại.
-  * Lưu tiến độ sau từng sản phẩm vào `data/products/push-checkpoint.json` và `checkpoints/products-checkpoint.json` để hỗ trợ tiếp tục chạy khi bị ngắt giữa chừng (dùng `--reset-push` để đẩy lại từ đầu).
+  * **Giá bán (`regularPrice` & `salePrice`):** Parse độc lập giá hiện tại trên WooCommerce; tự động gửi `salePrice: null` nếu `salePrice >= regularPrice` hoặc `<= 0` trong khi vẫn giữ nguyên `info.priceSale` gốc từ Legacy.
+  * **Trích xuất ảnh ưu tiên đa tầng:** `colors[].files` -> `standaloneFiles` -> `sizes[].thumbnailSrc` -> `info.thumbnailSrc` (loại bỏ `logo.png`).
+  * **Bóc tách thông số kỹ thuật:** Parse thẻ `<table>` trong `description.contentKt` thành `attributes` của WooCommerce khi tạo mới hoặc khi `--force`.
+  * **Ánh xạ Taxonomy:** Đọc ID danh mục (`categories: [Int]`) và thương hiệu (`brands: [Int]`) từ `productCategories-checkpoint.json` / `productBrands-checkpoint.json` (fallback truy vấn trực tiếp WPGraphQL nếu thiếu file checkpoint).
+* **Đối chiếu thông minh & Bảo toàn nội dung biên tập (`04-diff.js`):**
+  * **Mặc định (`light`):** Luôn so sánh `name`, `regularPrice`, `salePrice`, `stockStatus`, `catalogVisibility`, `featured`, `categories`, `brands`, `info` (đủ 13 trường), `description` (8 trường, trừ `content` & `contentKt`), `sizes` (10 trường) và `colors` (11 trường + mảng `files` 5 trường). Không diff `google`, `content`, `contentKt`, `productDescription`.
+  * **Chế độ đầy đủ (`--force`):** So sánh thêm `description.content`, `description.contentKt` và `google.*`. Nếu `wp-products.json` đang lưu `fetchMode="light"`, hệ thống chặn sớm và yêu cầu chạy lại `--step=wp --force`.
+* **Cập nhật theo nhóm & Chống tạo trùng (`05-push-wp.js`):**
+  * **Tạo mới (TH1):** Gửi đầy đủ `description`, `images`, `attributes`, taxonomy và full `fitgearLegacyProductMeta`.
+  * **Cập nhật (TH2 — mặc định):** Cập nhật `name`, giá, kho, hiển thị, taxonomy và **chỉ gửi các nhóm `fitgearLegacyProductMeta` có thay đổi** (`info`, `description` không kèm `content`/`contentKt`, `sizes`, `colors` đủ `files`) để bảo toàn `content`, `contentKt`, `google`, `images`, `attributes` đã biên tập trên WordPress.
+  * **Cập nhật đầy đủ (TH2 — `--force`):** Ghi đè toàn bộ như TH1.
+  * Pre-check trùng `legacyId` theo batch tối đa 100 trước khi `createProduct` (tự chuyển sang `updateProduct` nếu đã tồn tại), hậu kiểm sau timeout và lưu tiến độ từng sản phẩm vào `push-checkpoint.json` / `products-checkpoint.json`.
 
-### Chuẩn hóa riêng cho `newCategories` (Pipeline 4 bước)
+### 3.4. `newCategories` (Pipeline 4 bước)
 
-* **Nguồn dữ liệu & Ánh xạ trường (`01-fetch-legacy.js`, `new-category-mapper.js`):** Gọi `POST` (`application/x-www-form-urlencoded`) tới `/category/getNewsTypeRoot`, làm phẳng cây phân cấp (nếu có) và ánh xạ đầy đủ 20 trường có tiền tố `_` (`_name`, `_key`, `_old_key`, `_old_key_root`, `_type`, `_parent`, `_ordering`, `_published`, `_is_sale`, `_home`, `_image`, `_banner`, `_link`, `_icon`, `_icon2`, `_ads`, `_google_title`, `_google_keywords`, `_google_description` cùng `id`).
+* **Nguồn dữ liệu & Ánh xạ trường (`01-fetch-legacy.js`, `new-category-mapper.js`):** Gọi `POST` (`application/x-www-form-urlencoded`) tới `/category/getNewsTypeRoot`, làm phẳng cây phân cấp và ánh xạ đầy đủ 20 trường có tiền tố `_`.
 * **Phân tầng cha – con & Tra cứu động (`03-diff.js`, `04-push-wp.js`):** Sắp xếp topo theo độ sâu cây (`treeDepth`) để tạo danh mục gốc trước, sau đó tra cứu `parentDatabaseId` qua `category(id: "...", idType: LEGACY_NEW_CATEGORY_ID)` để gắn cho danh mục con.
-* **Đồng bộ ảnh & Bảo toàn dữ liệu gốc:** Tự động tải các tệp ảnh tương đối từ `${LEGACY_BASE_URL}/files/category/<file>` (`image`, `banner`, `icon`, `icon2`, `ads`) lên WP Media Library (`/wp-json/wp/v2/media`, cache qua `media-checkpoint.json`), đồng thời giữ nguyên giá trị gốc từ API cũ trong `fitgearLegacyNewCategoryMeta`.
-* **Cập nhật thông minh & Checkpoint:** Chỉ gọi `updateCategory` khi phát hiện thay đổi thực tế trên trường chuẩn WordPress (`name`, `slug`, `description`, `parentDatabaseId`) hoặc metadata ACF (`info`, `google`), trừ khi bật `--force`. Xuất bảng ánh xạ `legacyId -> databaseId` ra `checkpoints/newCategories-checkpoint.json` phục vụ module `news`.
+* **Đồng bộ ảnh & Bảo toàn dữ liệu gốc:** Tự động tải ảnh tương đối từ `${LEGACY_BASE_URL}/files/category/<file>` lên WP Media Library (cache qua `media-checkpoint.json`) và giữ nguyên dữ liệu gốc trong `fitgearLegacyNewCategoryMeta`.
 
-### Chuẩn hóa & Đối chiếu riêng cho `news` (Pipeline 4 bước)
+### 3.5. `news` (Pipeline 4 bước)
 
-* **Tải dữ liệu & Phân trang chịu tải (`01-fetch-legacy.js`, `02-fetch-wp.js`, `news-client.js`):**
-  * Tải danh sách bài viết từ `/post/getNews` (phân trang `page`/`rows`) lưu vào `data/news/legacy-news.json`.
-  * Truy vấn toàn bộ bài viết trên WordPress (bao gồm cả trạng thái `PUBLISH`, `PRIVATE`, `DRAFT`) kèm `featuredImage`, `categories`, `tags` và `fitgearLegacyNewMeta`; tự động giảm `first` nếu gặp lỗi gateway/timeout (`HTTP 502`/`504`) và đồng bộ `legacyId -> wpPostId` ra `checkpoints/news-checkpoint.json`.
-* **Quy tắc chuyển đổi trường dữ liệu (`news-mapper.js`):**
-  * **Trạng thái (`status`):** `_published === "1"` -> `PUBLISH`, ngược lại -> `PRIVATE`.
-  * **Ngày đăng (`date`):** Chuyển đổi định dạng `DD/MM/YYYY` (hoặc `DD/MM/YYYY HH:mm:ss`) từ `_create_at` sang `YYYY/MM/DD` (e.g. `13/12/2026` -> `2026/12/13`) để WordPress lưu đúng thời gian gốc.
-  * **Chuyên mục (`categories`):** Ánh xạ `_category_id` sang `wpCategoryId` thông qua `checkpoints/newCategories-checkpoint.json` (tự động fallback truy vấn `category(id, idType: LEGACY_NEW_CATEGORY_ID)` nếu thiếu trong checkpoint) và truyền `{ append: false, nodes: [{ id }] }`.
-  * **Thẻ từ khóa (`tags`):** Tách chuỗi `_google_keywords` theo dấu `,` hoặc `;`, decode HTML entities, loại bỏ trùng lặp không phân biệt hoa/thường và truyền `{ append: false, nodes: [{ name }] }`.
-  * **Mô tả ngắn (`excerpt`) & Metadata gốc:** Decode HTML entities của `_google_description` làm `excerpt`; giữ nguyên toàn bộ dữ liệu gốc từ API cũ trong `fitgearLegacyNewMeta` (`info`, `description`, `google`).
-* **Đồng bộ ảnh đại diện (`image: PostImageInput`) & Ảnh/Link nội dung (`content`):**
-  * **Ảnh đại diện (`featuredImage`):** Chuẩn hóa URL từ `_thumbnail_src` (hoặc fallback `${LEGACY_BASE_URL}/files/news/${_image}`), upload qua `ensureWpMediaAsset` lên `/wp-json/wp/v2/media` (cache tại `checkpoints/media-checkpoint.json`) và truyền `image: { id, altText, title }`. **Quy tắc bảo toàn:** chỉ gán ảnh đại diện khi **tạo mới (`createPost`)**, khi **bài trên WordPress chưa có `featuredImage`**, hoặc khi chạy kèm cờ **`--force`**.
-  * **Nội dung chi tiết (`content`):** Xử lý qua `rewriteDescriptionHtml` (`stripLegacyAnchors: false`) để tải toàn bộ ảnh nội dung (`/files/common/...`) lên WP Media Library và chuyển các liên kết nội bộ `https://fitgearshop.vn/...` thành đường dẫn tương đối `/...`.
-* **Đối chiếu thông minh & Bảo toàn nội dung biên tập (`03-diff.js`, `04-push-wp.js`):**
-  * So sánh 2 nhóm tiêu chí: **Cấu trúc & Metadata** (`status`, `date` theo `YYYY-MM-DD`, `categories`, `tags`, `excerpt`, trạng thái thiếu `featuredImage`, và 16 trường con trong `fitgearLegacyNewMeta`) và **Nội dung biên tập** (`title`, `content` đã chuẩn hóa HTML).
-  * Nếu bài viết chỉ khác `title` hoặc `content` (cấu trúc và metadata giống hệt), hệ thống phân loại vào `skipped` để bảo vệ phần chỉnh sửa thủ công của biên tập viên trên CMS (chỉ ghi đè khi chạy kèm `--force`).
+* **Tải dữ liệu & Phân trang chịu tải (`01-fetch-legacy.js`, `02-fetch-wp.js`, `news-client.js`):** Tải bài viết từ `/post/getNews`, truy vấn WordPress bao gồm `PUBLISH`, `PRIVATE`, `DRAFT` và tự giảm `first` khi gặp lỗi `502`/`504`.
+* **Quy tắc chuyển đổi (`news-mapper.js`):** `_published === "1"` -> `PUBLISH` (ngược lại `PRIVATE`); chuyển `_create_at` (`DD/MM/YYYY`) sang `YYYY/MM/DD`; ánh xạ `_category_id` qua `newCategories-checkpoint.json`; tách `_google_keywords` thành `tags`; decode `_google_description` làm `excerpt`.
+* **Đồng bộ ảnh đại diện & HTML nội dung:** Chỉ gán `featuredImage` khi tạo mới, khi bài trên CMS chưa có ảnh đại diện, hoặc khi truyền `--force`. Nội dung `content` được xử lý qua `rewriteDescriptionHtml` (`stripLegacyAnchors: false`).
+* **Bảo toàn nội dung biên tập:** Nếu bài viết chỉ khác `title` hoặc `content`, hệ thống xếp vào `skipped` (chỉ ghi đè khi chạy kèm `--force`).
 
-### Chuẩn hóa & Đối chiếu riêng cho `tukiItems` (Pipeline 5 bước)
+### 3.6. `tukiItems` (Pipeline 5 bước)
 
-* **Nạp dữ liệu nguồn (`01-fetch-sheet.js`, `tuki-client.js`):** Hỗ trợ đọc trực tiếp từ Google Sheets thông qua `TUKI_SHEET_ID` (tên sheet mặc định `TONGHOP` cấu hình qua `TUKI_SHEET_NAME`) hoặc đọc từ file bảng tính cục bộ (`TUKI_SHEET_FILE`), lưu dữ liệu thô ra `data/tukiItems/sheet-tukiItems.json`.
-* **Chuẩn hóa & Phân loại mã hàng (`02-transform.js`, `tuki-mapper.js`):**
-  * Chuyển đổi các cột dữ liệu tồn kho và thông tin bán hàng đa kênh thành 3 nhóm metadata chuẩn trên WordPress CMS: `info`, `shopee1` và `tiktok`.
-  * **Nhận diện hàng trưng bày (`isDemoCode`):** Tự động gắn cờ `isDemoCode` cho các mã sản phẩm bắt đầu bằng tiền tố `DM` hoặc `FG`.
-* **Truy vấn & Đối chiếu dữ liệu (`03-fetch-wp.js`, `04-diff.js`):** Truy vấn danh sách `tukiItems` hiện có trên WordPress qua WPGraphQL và đối chiếu chi tiết từng trường trong 3 nhóm `info`, `shopee1`, `tiktok` để phân loại thành `toCreate`, `toUpdate` hoặc `skipped`.
-* **Bảo toàn liên kết & Checkpoint an toàn (`05-push-wp.js`):**
-  * **Bảo toàn `link`:** Khi cập nhật bản ghi đã tồn tại, hệ thống giữ nguyên giá trị liên kết (`link`) đã cấu hình trên WordPress và chỉ ghi đè khi chạy kèm cờ `--force`.
-  * **Resume & Checkpoint:** Lưu trạng thái đẩy từng bản ghi vào `data/tukiItems/push-checkpoint.json` và `checkpoints/tukiItems-checkpoint.json` để hỗ trợ tiếp tục chạy an toàn khi bị gián đoạn (dùng `--reset-push` để đẩy lại từ đầu).
+* **Nạp dữ liệu nguồn (`01-fetch-sheet.js`, `tuki-client.js`):** Đọc từ Google Sheets (`TUKI_SHEET_ID`, sheet mặc định `TONGHOP`) hoặc file bảng tính cục bộ (`TUKI_SHEET_FILE`).
+* **Chuẩn hóa & Phân loại (`02-transform.js`, `tuki-mapper.js`):** Chuyển đổi dữ liệu tồn kho và bán hàng đa kênh thành 3 nhóm `info`, `shopee1`, `tiktok`; tự gắn cờ `isDemoCode` cho mã bắt đầu bằng `DM` hoặc `FG`.
+* **Bảo toàn liên kết & Resume (`05-push-wp.js`):** Giữ nguyên trường `link` đã cấu hình trên WordPress khi cập nhật thường (chỉ ghi đè khi có `--force`). Lưu tiến độ tại `data/tukiItems/push-checkpoint.json` và `checkpoints/tukiItems-checkpoint.json`.
+
+### 3.7. `tukiReconcile` (Pipeline 4 bước — chạy độc lập trên dữ liệu cục bộ)
+
+* **Mục đích:** Đối soát mã hàng kho Tuki với biến thể sản phẩm (`sizes` / `colors`) trên dữ liệu cục bộ để rà soát độ khớp và chênh lệch tồn kho.
+* **Luồng 4 bước:** `load` (`01-load-local.js`) -> `match` (`02-match-variations.js` dùng `variant-matcher.js`) -> `reconcile` (`03-reconcile-stock.js`) -> `report` (`04-report-export.js`).
+* **Tùy chọn riêng:** `--source=local`, `--min-score=<0..1>` (ngưỡng điểm tự động ghép cặp, mặc định `0.78`), `--export=xlsx` (xuất thêm báo cáo Excel).
+
+---
 
 ## 4. Cách sử dụng CLI
 
@@ -251,14 +271,22 @@ Hệ thống thực thi tuần tự theo đúng thứ tự phụ thuộc khóa n
 # Xem hướng dẫn đầy đủ
 node index.js --help
 
-# Chạy đồng bộ sản phẩm (đầy đủ 5 bước: fetch -> variations -> wp -> diff -> push)
+# Chạy đồng bộ sản phẩm (đầy đủ 5 bước, dùng cache biến thể & fetchMode=light)
 node index.js products
+
+# Chạy toàn bộ sản phẩm và ép tải lại biến thể mới nhất (không xóa push-checkpoint)
+node index.js products --reset-variations
+
+# Chạy cập nhật đầy đủ cả content, contentKt, google, images, attributes
+node index.js products --id=17192 --force --dry-run --debug-payload
+node index.js products --id=17192 --force
 
 # Chạy từng bước riêng lẻ của products
 node index.js products --step=legacy --limit=10
 node index.js products --step=variations --concurrency=10
-node index.js products --step=variations --reset-variations --id=17192
+node index.js products --step=variations --id=17192 --reset-variations
 node index.js products --step=wp
+node index.js products --step=wp --force
 node index.js products --step=diff
 node index.js products --step=push --dry-run
 node index.js products --step=push --id=17192 --reset-push --debug-payload
@@ -279,11 +307,16 @@ node index.js news
 
 # Chạy module dữ liệu kho Tuki (5 bước: fetch -> transform -> wp -> diff -> push)
 node index.js tukiItems --dry-run
-node index.js tukiItems --id=<ma_tuki> --dry-run --debug-payload
+node index.js tukiItems --id=STAX000001 --debug-payload
 node index.js tukiItems --force
 node index.js tukiItems
 
-# Chạy toàn bộ hệ thống theo thứ tự phụ thuộc
+# Chạy module đối soát kho Tuki với biến thể sản phẩm (4 bước cục bộ)
+node index.js tukiReconcile
+node index.js tukiReconcile --min-score=0.82 --export=xlsx
+node index.js tukiReconcile --id=26AU000015 --export=xlsx
+
+# Chạy toàn bộ hệ thống đồng bộ theo thứ tự phụ thuộc
 node index.js all --dry-run
 node index.js all
 ```
@@ -292,18 +325,23 @@ node index.js all
 
 | Tham số | Mô tả |
 | :--- | :--- |
-| `--step=<tên_bước>` | Chạy riêng 1 bước (`all`, `legacy` *[products]*, `fetch`, `variations` *[products]*, `transform` *[tukiItems]*, `wp`, `diff`, `push`) |
+| `--module=<tên>` | Chỉ định module cần chạy (tương đương tham số vị trí đầu tiên) |
+| `--step=<tên_bước>` | Chạy riêng 1 bước theo từng module (`products`: `all \| legacy \| fetch \| variations \| wp \| diff \| push`; `tukiItems`: `all \| fetch \| transform \| wp \| diff \| push`; `tukiReconcile`: `all \| load \| match \| reconcile \| report`; module khác: `all \| fetch \| wp \| diff \| push`; `all`: chỉ `all`) |
+| `--source=<nguồn>` | *(tukiReconcile)* Nguồn dữ liệu đối soát (mặc định: `local`) |
+| `--export=<định_dạng>` | *(tukiReconcile)* Xuất thêm file báo cáo (hỗ trợ: `xlsx` / `excel`) |
+| `--min-score=<0..1>` | *(tukiReconcile)* Ngưỡng điểm tự động ghép cặp biến thể (mặc định: `0.78`) |
 | `--dry-run` | Mô phỏng bước `push`, xuất file diff/checkpoint nhưng không ghi lên WordPress |
-| `--mode=create\|update` | Chỉ đẩy nhóm tạo mới hoặc cập nhật ở bước `push` |
-| `--id=<id>` | Chỉ xử lý 1 mã ID cụ thể từ website cũ hoặc mã hàng Tuki |
-| `--limit=<số>` | Giới hạn số lượng bản ghi xử lý |
-| `--concurrency=<số>` | Số luồng song song khi lấy biến thể sản phẩm (mặc định: `10`) |
-| `--force` | Ép cập nhật lại toàn bộ trường (kể cả `name`/`title`, `description`/`content`, `image`/`images`, `attributes`, `link`) và bỏ qua `push-checkpoint` |
-| `--reset` | Xóa toàn bộ cache/checkpoint của module hiện tại và chạy lại từ đầu |
-| `--reset-variations` | *(products)* Bỏ qua `variations-checkpoint.json`, tải lại biến thể từ web cũ |
+| `--mode=create\|update` | Chỉ đẩy nhóm tạo mới hoặc cập nhật ở bước `push` (không phân biệt hoa/thường, có kiểm tra hợp lệ) |
+| `--id=<id>` | Chỉ xử lý 1 mã ID cụ thể từ website cũ hoặc mã hàng Tuki (không chấp nhận giá trị rỗng) |
+| `--limit=<số>` | Giới hạn số lượng bản ghi xử lý (bắt buộc số nguyên `>= 1`) |
+| `--concurrency=<số>` | Số luồng song song khi lấy biến thể sản phẩm (`1..50`, mặc định: `10`) |
+| `--force` | *(products)* Tải đầy đủ (`fetchMode=full`), đối chiếu và ghi đè thêm `content`, `contentKt`, `google`, `images`, `attributes`; các module khác ép cập nhật lại bản ghi |
+| `--reset` | Xóa toàn bộ cache/checkpoint của module hiện tại và chạy lại từ đầu *(với `products`, chặn kết hợp cùng `--step=variations\|diff\|push`)* |
+| `--reset-variations` | *(products)* Bỏ qua cache `variations-checkpoint.json`, tải lại biến thể mới *(an toàn khi dùng kèm `--id`/`--limit`, không làm mất cache sản phẩm khác)* |
 | `--reset-push` | Bỏ qua `push-checkpoint.json` ở bước `push` |
 | `--debug-payload` | In chi tiết JSON GraphQL input trước khi gửi mutation |
-| `--skip-meta` | *(products)* Bỏ qua `fitgearLegacyProductMeta` khi đẩy dữ liệu |
+| `--skip-meta` | *(products)* Không gửi `fitgearLegacyProductMeta` khi push (dùng để test) |
+| `--help`, `-h` | Hiển thị hướng dẫn sử dụng |
 
 ### Lệnh tắt qua `npm scripts`
 
