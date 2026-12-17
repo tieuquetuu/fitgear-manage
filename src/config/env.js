@@ -47,6 +47,7 @@ const AVAILABLE_MODULES = [
     'newCategories',
     'news',
     'tukiItems',
+    'tukiReconcile',
 ];
 
 const MODULE_ALIASES = {
@@ -68,6 +69,11 @@ const MODULE_ALIASES = {
     tukiitem: 'tukiItems',
     'tuki-item': 'tukiItems',
     tuki: 'tukiItems',
+    tukireconcile: 'tukiReconcile',
+    'tuki-reconcile': 'tukiReconcile',
+    reconcile: 'tukiReconcile',
+    doisoat: 'tukiReconcile',
+    'doi-soat': 'tukiReconcile',
     all: 'all',
 };
 
@@ -101,6 +107,7 @@ function resolveEndpointUrl(rawVal, defaultPath = '') {
 
 const PRODUCT_PATHS = getModulePaths('products');
 const TUKI_ITEM_PATHS = getModulePaths('tukiItems');
+const TUKI_RECONCILE_PATHS = getModulePaths('tukiReconcile');
 
 module.exports = {
     ROOT_DIR,
@@ -203,6 +210,15 @@ module.exports = {
         TUKI_ITEMS_DIFF: TUKI_ITEM_PATHS.diffFile,
         PUSH_CHECKPOINT: TUKI_ITEM_PATHS.pushCheckpointFile,
         TUKI_ITEMS_CHECKPOINT: TUKI_ITEM_PATHS.checkpointFile,
+    },
+
+    // TukiReconcile-specific files
+    TUKI_RECONCILE_FILES: {
+        DATA_DIR: TUKI_RECONCILE_PATHS.dataDir,
+        LOGS_DIR: TUKI_RECONCILE_PATHS.logsDir,
+        MERGED_CATALOG: path.join(TUKI_RECONCILE_PATHS.dataDir, 'merged-catalog.json'),
+        MATCH_RESULT: path.join(TUKI_RECONCILE_PATHS.dataDir, 'tuki-variation-matches.json'),
+        RECONCILE_REPORT: path.join(TUKI_RECONCILE_PATHS.dataDir, 'tuki-reconcile-report.json'),
     },
 
     // Limits & concurrency

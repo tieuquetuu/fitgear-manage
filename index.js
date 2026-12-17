@@ -10,6 +10,7 @@ const { runProductBrandsModule } = require('./src/modules/productBrands');
 const { runNewsModule } = require('./src/modules/news');
 const { runNewCategoriesModule } = require('./src/modules/newCategories');
 const { runTukiItemsModule } = require('./src/modules/tukiItems');
+const { runTukiReconcileModule } = require('./src/modules/tukiReconcile');
 
 const MODULE_RUNNERS = {
     products: runProductsModule,
@@ -18,6 +19,7 @@ const MODULE_RUNNERS = {
     news: runNewsModule,
     newCategories: runNewCategoriesModule,
     tukiItems: runTukiItemsModule,
+    tukiReconcile: runTukiReconcileModule,
 };
 
 const ALL_EXECUTION_ORDER = [

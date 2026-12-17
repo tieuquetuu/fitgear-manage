@@ -1,7 +1,7 @@
 {
   "name": "fitgear-manage",
   "version": "1.0.0",
-  "description": "Modular management & synchronization CLI for FitgearShop (products, productCategories, productBrands, news, newCategories, tukiItems)",
+  "description": "Modular management & synchronization CLI for FitgearShop (products, productCategories, productBrands, news, newCategories, tukiItems, tukiReconcile)",
   "type": "commonjs",
   "main": "index.js",
   "scripts": {
@@ -20,7 +20,9 @@
     "sync:newCategories": "node index.js newCategories",
     "sync:newCategories:dry": "node index.js newCategories --dry-run",
     "sync:tukiItems": "node index.js tukiItems",
-    "sync:tukiItems:dry": "node index.js tukiItems --dry-run"
+    "sync:tukiItems:dry": "node index.js tukiItems --dry-run",
+    "reconcile:tuki": "node index.js tukiReconcile",
+    "reconcile:tuki:xlsx": "node index.js tukiReconcile --export=xlsx"
   },
   "dependencies": {
     "xlsx": "^0.18.5"
