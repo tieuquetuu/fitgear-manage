@@ -56,6 +56,49 @@ function normalizeHtmlForDiff(html = '') {
         .trim();
 }
 
+function normalizeSizeForDiff(s = {}) {
+    return {
+        name: toCleanString(s?.name),
+        id: toCleanString(s?.id),
+        productId: toCleanString(s?.productId),
+        default: toCleanString(s?.default, '0'),
+        kho: Math.max(0, toInt(s?.kho, 0)),
+        price: normalizeRawNumber(s?.price),
+        priceRegular: normalizeRawNumber(s?.priceRegular),
+        priceSale: normalizeRawNumber(s?.priceSale),
+        thumbnailSrc: toCleanString(s?.thumbnailSrc),
+        tukiCode: toCleanString(s?.tukiCode),
+    };
+}
+
+function normalizeColorFileForDiff(f = {}) {
+    return {
+        id: toCleanString(f?.id),
+        name: toCleanString(f?.name),
+        colorId: toCleanString(f?.colorId),
+        src: toCleanString(f?.src),
+        ordering: toCleanString(f?.ordering, '0') || '0',
+    };
+}
+
+function normalizeColorForDiff(c = {}) {
+    const files = Array.isArray(c?.files) ? c.files.map(normalizeColorFileForDiff) : [];
+    return {
+        name: toCleanString(c?.name),
+        id: toCleanString(c?.id),
+        productId: toCleanString(c?.productId),
+        color: toCleanString(c?.color).toLowerCase(),
+        default: toCleanString(c?.default, '0'),
+        stock: toCleanString(c?.stock, '0'),
+        kho: Math.max(0, toInt(c?.kho, 0)),
+        tukiCode: toCleanString(c?.tukiCode),
+        price: normalizeRawNumber(c?.price),
+        priceRegular: normalizeRawNumber(c?.priceRegular),
+        priceSale: normalizeRawNumber(c?.priceSale),
+        files,
+    };
+}
+
 function buildHtmlDiffDetail(field, wpHtml, legacyHtml) {
     const normOld = normalizeHtmlForDiff(wpHtml);
     const normNew = normalizeHtmlForDiff(legacyHtml);
@@ -103,7 +146,8 @@ function compareProductFields(
         }
     };
 
-    // 1. Các trường chuẩn của WooCommerce Product
+    // 1. Các trường chuẩn WooCommerce (luôn so sánh ở cả chế độ mặc định và --force)
+    pushChange('name', toCleanString(wpItem.name), toCleanString(legacyItem.name));
     pushChange(
         'regularPrice',
         normalizeNullablePrice(wpItem.regularPrice),
@@ -142,60 +186,14 @@ function compareProductFields(
         }
     }
 
-    // 2. Các trường HTML / Tên sản phẩm (chỉ đẩy khi --force, nếu không thì ghi vào skipped)
-    if (toCleanString(wpItem.name) !== toCleanString(legacyItem.name)) {
-        const nameDiff = {
-            field: 'name',
-            firstDiffIndex: 0,
-            oldSnippet: toCleanString(wpItem.name),
-            newSnippet: toCleanString(legacyItem.name),
-        };
-        if (force) {
-            pushChange('name', nameDiff.oldSnippet, nameDiff.newSnippet);
-        } else {
-            htmlDiffs.push(nameDiff);
-        }
-    }
-
-    const contentDiff = buildHtmlDiffDetail(
-        'description.content',
-        wpItem.description?.content || wpItem.productDescription || '',
-        legacyItem.description?.content || ''
-    );
-    if (contentDiff) {
-        if (force) {
-            changes.push({
-                field: 'description.content',
-                oldValue: contentDiff.oldSnippet,
-                newValue: contentDiff.newSnippet,
-            });
-        } else {
-            htmlDiffs.push(contentDiff);
-        }
-    }
-
-    const contentKtDiff = buildHtmlDiffDetail(
-        'description.contentKt',
-        wpItem.description?.contentKt || '',
-        legacyItem.description?.contentKt || ''
-    );
-    if (contentKtDiff) {
-        if (force) {
-            changes.push({
-                field: 'description.contentKt',
-                oldValue: contentKtDiff.oldSnippet,
-                newValue: contentKtDiff.newSnippet,
-            });
-        } else {
-            htmlDiffs.push(contentKtDiff);
-        }
-    }
-
-    // 3. Các trường metadata trong fitgearLegacyProductMeta
+    // 2. Metadata trong fitgearLegacyProductMeta
     if (!skipMeta) {
+        // Nhóm info (đủ 13 trường)
         const lInfo = legacyItem.info || {};
         const wInfo = wpItem.info || {};
 
+        pushChange('info.id', toCleanString(wInfo.id), toCleanString(lInfo.id));
+        pushChange('info.userId', toCleanString(wInfo.userId), toCleanString(lInfo.userId));
         pushChange('info.stock', toCleanString(wInfo.stock, '0'), toCleanString(lInfo.stock, '0'));
         pushChange('info.price', normalizeRawNumber(wInfo.price), normalizeRawNumber(lInfo.price));
         pushChange(
@@ -207,6 +205,12 @@ function compareProductFields(
             'info.priceSale',
             normalizeRawNumber(wInfo.priceSale),
             normalizeRawNumber(lInfo.priceSale)
+        );
+        pushChange('info.url', toCleanString(wInfo.url), toCleanString(lInfo.url));
+        pushChange(
+            'info.thumbnailSrc',
+            toCleanString(wInfo.thumbnailSrc),
+            toCleanString(lInfo.thumbnailSrc)
         );
         pushChange(
             'info.published',
@@ -230,6 +234,7 @@ function compareProductFields(
             toCleanString(lInfo.showSize, '0')
         );
 
+        // Nhóm description (8 trường, trừ content & contentKt ở chế độ mặc định)
         const lDesc = legacyItem.description || {};
         const wDesc = wpItem.description || {};
         pushChange('description.title', toCleanString(wDesc.title), toCleanString(lDesc.title));
@@ -253,22 +258,11 @@ function compareProductFields(
         pushChange('description.gift', toCleanString(wDesc.gift), toCleanString(lDesc.gift));
         pushChange('description.linkYt', toCleanString(wDesc.linkYt), toCleanString(lDesc.linkYt));
 
-        const lGoogle = legacyItem.google || {};
-        const wGoogle = wpItem.google || {};
-        pushChange('google.title', toCleanString(wGoogle.title), toCleanString(lGoogle.title));
-        pushChange(
-            'google.keywords',
-            toCleanString(wGoogle.keywords),
-            toCleanString(lGoogle.keywords)
+        // Nhóm sizes (10 trường)
+        const lSizes = (Array.isArray(legacyItem.sizes) ? legacyItem.sizes : []).map(
+            normalizeSizeForDiff
         );
-        pushChange(
-            'google.description',
-            toCleanString(wGoogle.description),
-            toCleanString(lGoogle.description)
-        );
-
-        const lSizes = Array.isArray(legacyItem.sizes) ? legacyItem.sizes : [];
-        const wSizes = Array.isArray(wpItem.sizes) ? wpItem.sizes : [];
+        const wSizes = (Array.isArray(wpItem.sizes) ? wpItem.sizes : []).map(normalizeSizeForDiff);
         if (JSON.stringify(wSizes) !== JSON.stringify(lSizes)) {
             changes.push({
                 field: 'sizes',
@@ -277,13 +271,63 @@ function compareProductFields(
             });
         }
 
-        const lColors = Array.isArray(legacyItem.colors) ? legacyItem.colors : [];
-        const wColors = Array.isArray(wpItem.colors) ? wpItem.colors : [];
+        // Nhóm colors (11 trường + mảng files 5 trường)
+        const lColors = (Array.isArray(legacyItem.colors) ? legacyItem.colors : []).map(
+            normalizeColorForDiff
+        );
+        const wColors = (Array.isArray(wpItem.colors) ? wpItem.colors : []).map(
+            normalizeColorForDiff
+        );
         if (JSON.stringify(wColors) !== JSON.stringify(lColors)) {
             changes.push({
                 field: 'colors',
                 oldValue: `${wColors.length} màu`,
                 newValue: `${lColors.length} màu`,
+            });
+        }
+
+        // 3. Các trường nặng chỉ đối chiếu khi cập nhật đầy đủ (--force)
+        if (force) {
+            const lGoogle = legacyItem.google || {};
+            const wGoogle = wpItem.google || {};
+            pushChange('google.title', toCleanString(wGoogle.title), toCleanString(lGoogle.title));
+            pushChange(
+                'google.keywords',
+                toCleanString(wGoogle.keywords),
+                toCleanString(lGoogle.keywords)
+            );
+            pushChange(
+                'google.description',
+                toCleanString(wGoogle.description),
+                toCleanString(lGoogle.description)
+            );
+        }
+    }
+
+    if (force) {
+        const contentDiff = buildHtmlDiffDetail(
+            'description.content',
+            wpItem.description?.content || wpItem.productDescription || '',
+            legacyItem.description?.content || ''
+        );
+        if (contentDiff) {
+            changes.push({
+                field: 'description.content',
+                oldValue: contentDiff.oldSnippet,
+                newValue: contentDiff.newSnippet,
+            });
+        }
+
+        const contentKtDiff = buildHtmlDiffDetail(
+            'description.contentKt',
+            wpItem.description?.contentKt || '',
+            legacyItem.description?.contentKt || ''
+        );
+        if (contentKtDiff) {
+            changes.push({
+                field: 'description.contentKt',
+                oldValue: contentKtDiff.oldSnippet,
+                newValue: contentKtDiff.newSnippet,
             });
         }
     }
@@ -297,6 +341,7 @@ function stepDiff(legacyItems = [], wpItems = [], options = {}) {
     let opts = options;
     let rawLegacyList = legacyItems;
     let rawWpList = wpItems;
+    let detectedWpFetchMode = '';
 
     if (legacyItems && !Array.isArray(legacyItems) && typeof legacyItems === 'object') {
         opts = legacyItems;
@@ -304,6 +349,7 @@ function stepDiff(legacyItems = [], wpItems = [], options = {}) {
         const wpData = readJsonSafe(PRODUCT_FILES.WP_PRODUCTS, null);
         rawLegacyList = Array.isArray(enrichedData?.items) ? enrichedData.items : [];
         rawWpList = Array.isArray(wpData?.items) ? wpData.items : [];
+        detectedWpFetchMode = toCleanString(wpData?.fetchMode);
     }
 
     const {
@@ -312,10 +358,26 @@ function stepDiff(legacyItems = [], wpItems = [], options = {}) {
         id = '',
         force = false,
         skipMeta = false,
+        wpFetchMode = detectedWpFetchMode,
         log = opts.logger || null,
     } = opts;
 
-    log?.step?.(4, 'Đối chiếu dữ liệu sản phẩm Legacy <-> WordPress (Diff)');
+    const cleanWpFetchMode = toCleanString(wpFetchMode).toLowerCase();
+    if (force && cleanWpFetchMode === 'light') {
+        throw new Error(
+            'Dữ liệu WordPress cục bộ đang ở chế độ tải nhẹ (fetchMode="light", không có content/contentKt/google). Hãy chạy lại "--step=wp --force" hoặc "--step=all --force" trước khi diff đầy đủ.'
+        );
+    }
+    if (force && !cleanWpFetchMode) {
+        log?.warn?.(
+            'Không xác định được fetchMode trong dữ liệu WordPress cục bộ; nếu file wp-products.json được tải ở chế độ nhẹ, hãy chạy lại "--step=wp --force".'
+        );
+    }
+
+    log?.step?.(
+        4,
+        `Đối chiếu dữ liệu sản phẩm Legacy <-> WordPress (Diff) [mode=${force ? 'full' : 'light'}]`
+    );
 
     const legacyList = Array.isArray(rawLegacyList) ? rawLegacyList : [];
     const wpList = Array.isArray(rawWpList) ? rawWpList : [];
@@ -421,6 +483,7 @@ function stepDiff(legacyItems = [], wpItems = [], options = {}) {
             id: targetId || null,
             force: Boolean(force),
             skipMeta: Boolean(skipMeta),
+            wpFetchMode: cleanWpFetchMode || 'unknown',
         },
         summary: {
             totalLegacy: filteredLegacy.length,
@@ -455,7 +518,7 @@ function stepDiff(legacyItems = [], wpItems = [], options = {}) {
 
     if (skipped.length > 0) {
         log?.warn?.(
-            `Bỏ qua ${skipped.length} sản phẩm chỉ thay đổi HTML/tên (dùng --force để ghi đè).`
+            `Bỏ qua ${skipped.length} sản phẩm chỉ thay đổi HTML (dùng --force để ghi đè).`
         );
     }
 
@@ -472,5 +535,8 @@ module.exports = {
     stepDiffProducts: stepDiff,
     compareProductFields,
     buildHtmlDiffDetail,
+    normalizeSizeForDiff,
+    normalizeColorFileForDiff,
+    normalizeColorForDiff,
     loadTaxonomyMaps,
 };

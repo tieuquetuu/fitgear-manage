@@ -12,6 +12,8 @@ const {
 } = require('../../core/transform');
 const { rewriteDescriptionHtml } = require('../../services/media-sync');
 
+const LIGHT_META_GROUPS = ['info', 'description', 'sizes', 'colors'];
+
 function normalizeBinaryFlag(value, fallback = '0') {
     const raw = Array.isArray(value) ? value[0] : value;
     const str = toCleanString(raw).toLowerCase();
@@ -583,13 +585,23 @@ function parseTableAttributesFromHtml(contentKt = '') {
     return Array.from(attrMap.values());
 }
 
-function buildLegacyProductMetaPayload(item) {
+function buildLegacyProductMetaPayload(item, { full = true, includedGroups = null } = {}) {
     const info = item?.info || {};
     const desc = item?.description || {};
     const google = item?.google || {};
 
-    return {
-        info: {
+    const defaultGroups = full ? [...LIGHT_META_GROUPS, 'google'] : LIGHT_META_GROUPS;
+    const allowedSet =
+        includedGroups instanceof Set
+            ? includedGroups
+            : Array.isArray(includedGroups)
+                ? new Set(includedGroups)
+                : new Set(defaultGroups);
+
+    const payload = {};
+
+    if (allowedSet.has('info')) {
+        payload.info = {
             id: toCleanString(info.id),
             userId: toCleanString(info.userId),
             stock: normalizeBinaryFlag(info.stock, '0'),
@@ -603,8 +615,11 @@ function buildLegacyProductMetaPayload(item) {
             homeSale: normalizeBinaryFlag(info.homeSale, '0'),
             homeSapve: normalizeBinaryFlag(info.homeSapve, '0'),
             showSize: normalizeBinaryFlag(info.showSize, '0'),
-        },
-        description: {
+        };
+    }
+
+    if (allowedSet.has('description')) {
+        const descPayload = {
             title: toCleanString(desc.title),
             title2: toCleanString(desc.title2),
             categoryId: toCleanString(desc.categoryId),
@@ -613,15 +628,24 @@ function buildLegacyProductMetaPayload(item) {
             status: normalizeStatusCode(desc.status),
             gift: toCleanString(desc.gift),
             linkYt: toCleanString(desc.linkYt),
-            content: String(desc.content || ''),
-            contentKt: String(desc.contentKt || ''),
-        },
-        google: {
+        };
+        if (full) {
+            descPayload.content = String(desc.content || '');
+            descPayload.contentKt = String(desc.contentKt || '');
+        }
+        payload.description = descPayload;
+    }
+
+    if (full && allowedSet.has('google')) {
+        payload.google = {
             title: toCleanString(google.title),
             keywords: toCleanString(google.keywords),
             description: toCleanString(google.description),
-        },
-        sizes: Array.isArray(item?.sizes)
+        };
+    }
+
+    if (allowedSet.has('sizes')) {
+        payload.sizes = Array.isArray(item?.sizes)
             ? item.sizes.map((s) => ({
                 name: toCleanString(s.name),
                 id: toCleanString(s.id),
@@ -634,8 +658,11 @@ function buildLegacyProductMetaPayload(item) {
                 thumbnailSrc: toCleanString(s.thumbnailSrc),
                 tukiCode: toCleanString(s.tukiCode),
             }))
-            : [],
-        colors: Array.isArray(item?.colors)
+            : [];
+    }
+
+    if (allowedSet.has('colors')) {
+        payload.colors = Array.isArray(item?.colors)
             ? item.colors.map((c) => ({
                 name: toCleanString(c.name),
                 id: toCleanString(c.id),
@@ -658,8 +685,40 @@ function buildLegacyProductMetaPayload(item) {
                     }))
                     : [],
             }))
-            : [],
-    };
+            : [];
+    }
+
+    return Object.keys(payload).length > 0 ? payload : null;
+}
+
+function resolveChangedMetaGroups(changedFields = null) {
+    if (!Array.isArray(changedFields)) {
+        return new Set(LIGHT_META_GROUPS);
+    }
+
+    if (changedFields.includes('_dedup_reclassified')) {
+        return new Set(LIGHT_META_GROUPS);
+    }
+
+    const groups = new Set();
+    for (const rawField of changedFields) {
+        const field = toCleanString(rawField);
+        if (field.startsWith('info.')) {
+            groups.add('info');
+        } else if (
+            field.startsWith('description.') &&
+            field !== 'description.content' &&
+            field !== 'description.contentKt'
+        ) {
+            groups.add('description');
+        } else if (field === 'sizes') {
+            groups.add('sizes');
+        } else if (field === 'colors') {
+            groups.add('colors');
+        }
+    }
+
+    return groups;
 }
 
 function resolveTaxonomyIds(item, { categoryMap = {}, brandMap = {} } = {}) {
@@ -725,7 +784,10 @@ async function buildCreateProductInput(
         input.attributes = attributes;
     }
     if (!skipMeta) {
-        input.fitgearLegacyProductMeta = buildLegacyProductMetaPayload(item);
+        const metaPayload = buildLegacyProductMetaPayload(item, { full: true });
+        if (metaPayload) {
+            input.fitgearLegacyProductMeta = metaPayload;
+        }
     }
 
     return input;
@@ -741,6 +803,7 @@ async function buildUpdateProductInput(
         force = false,
         dryRun = false,
         skipMeta = false,
+        changedFields = null,
         logger = null,
     } = {}
 ) {
@@ -761,6 +824,7 @@ async function buildUpdateProductInput(
 
     const input = {
         id: numericDbId,
+        name: item.name,
         catalogVisibility: toCatalogVisibilityEnum(item?.info?.published),
         stockStatus: toStockStatusEnum(item?.info?.stock),
         featured: item?.info?.hot === '1',
@@ -778,15 +842,19 @@ async function buildUpdateProductInput(
         input.salePrice = null;
     }
 
-    if (categories.length > 0) {
+    const shouldSendAllTaxonomy =
+        force ||
+        !Array.isArray(changedFields) ||
+        changedFields.includes('_dedup_reclassified');
+
+    if ((shouldSendAllTaxonomy || changedFields.includes('categories')) && categories.length > 0) {
         input.categories = categories;
     }
-    if (brands.length > 0) {
+    if ((shouldSendAllTaxonomy || changedFields.includes('brands')) && brands.length > 0) {
         input.brands = brands;
     }
 
     if (force) {
-        input.name = item.name;
         const images = extractProductImageInputs(item);
         const attributes = parseTableAttributesFromHtml(item?.description?.contentKt || '');
         input.description = await rewriteDescriptionHtml(item?.description?.content || '', {
@@ -804,13 +872,21 @@ async function buildUpdateProductInput(
     }
 
     if (!skipMeta) {
-        input.fitgearLegacyProductMeta = buildLegacyProductMetaPayload(item);
+        const includedGroups = force ? null : resolveChangedMetaGroups(changedFields);
+        const metaPayload = buildLegacyProductMetaPayload(item, {
+            full: Boolean(force),
+            includedGroups,
+        });
+        if (metaPayload) {
+            input.fitgearLegacyProductMeta = metaPayload;
+        }
     }
 
     return input;
 }
 
 module.exports = {
+    LIGHT_META_GROUPS,
     normalizeBinaryFlag,
     normalizeStatusCode,
     normalizeHexColor,
@@ -828,6 +904,7 @@ module.exports = {
     extractProductImageInputs,
     parseTableAttributesFromHtml,
     buildLegacyProductMetaPayload,
+    resolveChangedMetaGroups,
     resolveTaxonomyIds,
     buildCreateProductInput,
     buildUpdateProductInput,

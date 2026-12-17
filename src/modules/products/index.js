@@ -16,6 +16,8 @@ const { stepFetchWp } = require('./steps/03-fetch-wp');
 const { stepDiff } = require('./steps/04-diff');
 const { stepPushWp } = require('./steps/05-push-wp');
 
+const RESET_BLOCKED_STEPS = new Set(['variations', 'diff', 'push']);
+
 function resetModuleFiles(log) {
     const targets = [
         PRODUCT_FILES.LEGACY_PRODUCTS,
@@ -57,6 +59,18 @@ function extractLegacyToWpIdMap(checkpointFile) {
         }
     }
     return map;
+}
+
+function resolveKnownLegacyIds() {
+    const enrichedParsed = readJsonSafe(PRODUCT_FILES.LEGACY_PRODUCTS_ENRICHED, null);
+    if (Array.isArray(enrichedParsed?.items) && enrichedParsed.items.length > 0) {
+        return enrichedParsed.items.map((i) => i.legacyId);
+    }
+    const legacyParsed = readJsonSafe(PRODUCT_FILES.LEGACY_PRODUCTS, null);
+    if (Array.isArray(legacyParsed?.items) && legacyParsed.items.length > 0) {
+        return legacyParsed.items.map((i) => i.legacyId);
+    }
+    return [];
 }
 
 async function resolveTaxonomyMaps({ dryRun = false, log = null } = {}) {
@@ -105,15 +119,30 @@ async function runProductsModule(options = {}) {
         onlyId ? `id=${onlyId}` : '',
         limit > 0 ? `limit=${limit}` : '',
         `concurrency=${concurrency}`,
-        force ? 'force=true' : '',
+        force ? 'force=true (FULL)' : 'fetch=light',
         skipMeta ? 'skipMeta=true' : '',
         reset ? 'reset=true' : '',
+        resetVariations ? 'resetVariations=true' : '',
+        resetPush ? 'resetPush=true' : '',
+        debugPayload ? 'debugPayload=true' : '',
     ]
         .filter(Boolean)
         .join(' | ');
 
     log.banner(`ĐỒNG BỘ SẢN PHẨM (PRODUCTS)\n  Cấu hình: ${flagsSummary}`);
     log.dim(`File log chi tiết: ${log.logFilePath}`);
+
+    if (reset && RESET_BLOCKED_STEPS.has(step)) {
+        const hint =
+            step === 'variations'
+                ? 'Hãy dùng "--reset-variations" thay vì "--reset" khi chỉ chạy lại Bước 2.'
+                : step === 'push'
+                    ? 'Hãy dùng "--reset-push" thay vì "--reset" khi chỉ chạy lại Bước 5.'
+                    : 'Không cần "--reset" khi chạy "--step=diff" vì Bước 4 cần dữ liệu đầu vào từ Bước 2 và Bước 3.';
+        throw new Error(
+            `Không thể kết hợp "--reset" với "--step=${step}" vì "--reset" sẽ xóa cả file dữ liệu đầu vào của bước này. ${hint}`
+        );
+    }
 
     if (reset) {
         resetModuleFiles(log);
@@ -143,11 +172,18 @@ async function runProductsModule(options = {}) {
 
     if (step === 'diff') {
         const enrichedItems = readItemsFromFile(PRODUCT_FILES.LEGACY_PRODUCTS_ENRICHED, 'variations');
-        const wpItems = readItemsFromFile(PRODUCT_FILES.WP_PRODUCTS, 'wp');
-        return stepDiff(enrichedItems, wpItems, {
+        const wpParsed = readJsonSafe(PRODUCT_FILES.WP_PRODUCTS, null);
+        if (!wpParsed || !Array.isArray(wpParsed.items)) {
+            throw new Error(
+                `Không tìm thấy dữ liệu hợp lệ tại ${PRODUCT_FILES.WP_PRODUCTS}. Hãy chạy "--step=wp" trước.`
+            );
+        }
+        return stepDiff(enrichedItems, wpParsed.items, {
             outputFile: PRODUCT_FILES.PRODUCTS_DIFF,
             onlyId,
             force,
+            skipMeta,
+            wpFetchMode: wpParsed.fetchMode || '',
             log,
         });
     }
@@ -157,14 +193,12 @@ async function runProductsModule(options = {}) {
     }
 
     if (step === 'wp') {
-        const enrichedParsed = readJsonSafe(PRODUCT_FILES.LEGACY_PRODUCTS_ENRICHED, null);
-        const legacyIds = Array.isArray(enrichedParsed?.items)
-            ? enrichedParsed.items.map((i) => i.legacyId)
-            : [];
+        const legacyIds = resolveKnownLegacyIds();
         return stepFetchWp({
             outputFile: PRODUCT_FILES.WP_PRODUCTS,
             onlyId,
             legacyIds,
+            force,
             log,
         });
     }
@@ -189,6 +223,7 @@ async function runProductsModule(options = {}) {
             outputFile: PRODUCT_FILES.WP_PRODUCTS,
             onlyId,
             legacyIds: enriched.items.map((i) => i.legacyId),
+            force,
             log,
         });
         return { legacy, enriched, wp };
@@ -239,6 +274,7 @@ async function runProductsModule(options = {}) {
         outputFile: PRODUCT_FILES.WP_PRODUCTS,
         onlyId,
         legacyIds: enriched.items.map((i) => i.legacyId),
+        force,
         log,
     });
 
@@ -246,6 +282,8 @@ async function runProductsModule(options = {}) {
         outputFile: PRODUCT_FILES.PRODUCTS_DIFF,
         onlyId,
         force,
+        skipMeta,
+        wpFetchMode: wp.fetchMode || '',
         log,
     });
 

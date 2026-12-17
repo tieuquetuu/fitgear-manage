@@ -3,6 +3,7 @@ const { readJsonSafe, writeJsonAtomic, toCleanString, formatDuration } = require
 const { sleep } = require('../../../core/retry');
 const { syncProductImagesBatch } = require('../../../services/media-sync');
 const {
+    MAX_WP_BATCH_SIZE,
     fetchWpProductByLegacyId,
     fetchWpProductsSummaryByLegacyIds,
     createWpProduct,
@@ -92,7 +93,7 @@ async function resolveCreateQueueDuplicates(queue, { dryRun = false, log = null 
 
     try {
         existingNodes = await fetchWpProductsSummaryByLegacyIds(createIds, {
-            batchSize: 20,
+            batchSize: MAX_WP_BATCH_SIZE,
             logger: log,
         });
     } catch (err) {
@@ -209,7 +210,7 @@ async function stepPushWp(
         ? 'DRY-RUN (Mô phỏng)'
         : force
             ? 'LIVE + FORCE (Ghi đè toàn bộ)'
-            : 'LIVE (Ghi lên WordPress)';
+            : 'LIVE (Cập nhật mặc định)';
     log?.step?.(5, `Đồng bộ sản phẩm lên WordPress CMS [${modeLabel}]`);
 
     const normalizedMode = toCleanString(onlyMode).toLowerCase();
@@ -298,6 +299,7 @@ async function stepPushWp(
             const item = queue[i];
             const isUpdate = item.action === 'update';
             const targetDatabaseId = Number(item.databaseId || item.existingWp?.databaseId) || 0;
+            const changedFields = (item.changes || []).map((c) => c.field);
             const input = isUpdate
                 ? await buildUpdateProductInput(item.data, targetDatabaseId, item.existingWp, {
                     categoryMap,
@@ -305,6 +307,7 @@ async function stepPushWp(
                     force,
                     dryRun: true,
                     skipMeta,
+                    changedFields,
                     logger: log,
                 })
                 : await buildCreateProductInput(item.data, {
@@ -325,10 +328,15 @@ async function stepPushWp(
                 ? `${force ? 'UPDATE-FORCE' : 'UPDATE'} WP #${targetDatabaseId}`
                 : 'CREATE';
             const taxNote = `cats=[${(input.categories || []).join(',')}] brands=[${(input.brands || []).join(',')}]`;
+            const metaGroups = input.fitgearLegacyProductMeta
+                ? Object.keys(input.fitgearLegacyProductMeta).join(',')
+                : 'none';
             const imgNote = stats
                 ? `images=${input.images?.length || 0} (cache=${stats.cached}, new=${stats.uploaded})`
                 : 'images=none';
-            log?.dim?.(`[${i + 1}/${queue.length}] [${tag}] #${item.legacyId} ${item.name} | ${taxNote} | ${imgNote}`);
+            log?.dim?.(
+                `[${i + 1}/${queue.length}] [${tag}] #${item.legacyId} ${item.name} | ${taxNote} | meta=[${metaGroups}] | ${imgNote}`
+            );
             if (debugPayload) {
                 log?.dim?.(JSON.stringify(input, null, 2));
             }
@@ -353,6 +361,7 @@ async function stepPushWp(
         const item = queue[i];
         const isUpdate = item.action === 'update';
         const targetDatabaseId = Number(item.databaseId || item.existingWp?.databaseId) || 0;
+        const changedFields = (item.changes || []).map((c) => c.field);
         const prefix = `[${i + 1}/${queue.length}]`;
         const itemStartedAt = performance.now();
 
@@ -364,6 +373,7 @@ async function stepPushWp(
                     force,
                     dryRun: false,
                     skipMeta,
+                    changedFields,
                     logger: log,
                 })
                 : await buildCreateProductInput(item.data, {
@@ -413,9 +423,9 @@ async function stepPushWp(
                 log?.success?.(
                     `${prefix} Cập nhật #${item.legacyId} "${item.name}" -> WP #${record.databaseId} (${record.slug}) [${itemElapsed}]`
                 );
-                const changedFields = (item.changes || []).map((c) => c.field).join(', ');
-                if (changedFields) {
-                    log?.dim?.(`Trường đã cập nhật: ${changedFields}`);
+                const changedFieldsSummary = changedFields.join(', ');
+                if (changedFieldsSummary) {
+                    log?.dim?.(`Trường đã cập nhật: ${changedFieldsSummary}`);
                 }
             } else {
                 report.created.push(record);
@@ -480,6 +490,7 @@ async function stepPushWp(
 
             try {
                 const existingNode = await fetchWpProductByLegacyId(deferredItem.legacyId, {
+                    full: true,
                     logger: log,
                 });
 
@@ -539,6 +550,7 @@ async function stepPushWp(
                         if (isUncertainCreateTimeoutError(retryErr)) {
                             await sleep(DEFERRED_STABILIZE_MIN_MS);
                             const lateNode = await fetchWpProductByLegacyId(deferredItem.legacyId, {
+                                full: true,
                                 logger: log,
                             });
                             if (lateNode) {
